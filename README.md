@@ -120,7 +120,7 @@ See the end of `SKILL.md`. Nothing was tried against a real node yet.
     cargo test
 
 The generated code of `celaut-proto` is committed, so a build needs no `protoc`. To move to a
-newer `celaut.proto`, copy it from nodo `dev` and regenerate with the tool that chatui uses
+newer `celaut.proto`, copy `contract/celaut.proto` and `contract/buffer.proto` from nodo `dev` (or `stable`), update `protos/SOURCE`, and regenerate with the tool that chatui uses
 (`rust/tools/gen-protos`).
 
 ## License

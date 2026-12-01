@@ -1,7 +1,7 @@
 //! Protobuf types of the Celaut node `Gateway`.
 //!
 //! The `.proto` files in `protos/` are copied from
-//! [celaut-project/nodo](https://github.com/celaut-project/nodo) (`protos/`). The commit
+//! [celaut-project/nodo](https://github.com/celaut-project/nodo) (`contract/`). The commit
 //! is in `protos/SOURCE`. The Rust code in `src/gen/` is generated from them with
 //! `prost-build` and committed, so a build needs no `protoc`.
 
