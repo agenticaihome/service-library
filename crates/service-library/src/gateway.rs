@@ -191,13 +191,12 @@ impl Gateway {
         }
     }
 
-    /// `GetPeerInfo`: the addresses and the rates of the node, with no check of the
-    /// signature (use [`Gateway::verified_peer_info`] for that). It is free, and the node
-    /// answers anyone.
+    /// `GetPeerInfo`: the addresses and the rates of the node, once its signature verifies
+    /// ([`Gateway::verified_peer_info`]): a `Peer` with no signature, or with one that does
+    /// not verify, is refused, as nodo refuses it (`manager.open_peer`, no fallback). It is
+    /// free, and the node answers anyone.
     pub async fn peer_info(&self) -> Result<Peer, Error> {
-        let signed = self.signed_peer_info().await?;
-        crate::signing::content(&signed)
-            .ok_or_else(|| Error::Protocol("the peer info of the node is not a Peer".to_string()))
+        Ok(self.verified_peer_info().await?.1)
     }
 
     /// `GetPeerInfo` as the node gives it: the `Peer` in a `Signed` by its identity key

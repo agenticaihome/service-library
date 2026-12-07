@@ -149,8 +149,8 @@ struct Fake {
     /// A stop that gives back this much in the answer and less in the ledger.
     ledger_refund: Mutex<Option<u128>>,
     rates: bool,
-    key: Mutex<String>,
-    /// 0: the `Peer` has no signature. 1: it is signed by SEED. 2: signed, then a rate changed.
+    /// 0: the `Peer` has no signature. 1 (default): it is signed by SEED. 2: signed, then a
+    /// rate changed.
     peer_mode: AtomicUsize,
     /// The date of the first movement. The rows keep their date between reads, as a real
     /// ledger does: the hash of a row covers it.
@@ -167,8 +167,7 @@ impl Fake {
             stop_refund: Mutex::new(500),
             ledger_refund: Mutex::new(None),
             rates: true,
-            key: Mutex::new(PEER_ID.to_string()),
-            peer_mode: AtomicUsize::new(0),
+            peer_mode: AtomicUsize::new(1),
             base_ts: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -201,9 +200,9 @@ impl Fake {
         self.reads.lock().unwrap().clone()
     }
 
-    /// The `Peer` of the node in a `Signed`: with no signature and the key `self.key` as the
-    /// signer of the body (mode 0), signed with `SEED` (mode 1), or signed and then with
-    /// other rates (mode 2).
+    /// The `Peer` of the node in a `Signed`: with no signature and the key of `SEED` as the
+    /// signer of the body (mode 0, the old unsigned form), signed with `SEED` (mode 1, the
+    /// default), or signed and then with other rates (mode 2).
     fn peer(&self) -> Signed {
         let rate = |formal: &str, n: &str| Rate {
             descriptor: Some(Descriptor {
@@ -227,9 +226,8 @@ impl Fake {
         };
         let mode = self.peer_mode.load(Ordering::SeqCst);
         if mode == 0 {
-            let mut body =
+            let body =
                 service_library::signing::body_with_seed(&SEED, peer.encode_to_vec()).unwrap();
-            body.signer = hex::decode(self.key.lock().unwrap().as_str()).unwrap_or_default();
             return Signed {
                 body: body.encode_to_vec(),
                 signature: Vec::new(),
@@ -959,7 +957,7 @@ async fn a_pinned_identity_is_checked_and_a_statement_of_another_key_fails() {
 }
 
 #[tokio::test]
-async fn without_a_pinned_identity_it_takes_the_advertised_key_and_says_so() {
+async fn without_a_pinned_identity_it_takes_the_signer_of_the_peer_and_says_so() {
     let fake = Fake::new();
     let v = verifier(&fake, 1).await;
     assert!(!v.identity_pinned());
@@ -968,7 +966,6 @@ async fn without_a_pinned_identity_it_takes_the_advertised_key_and_says_so() {
 #[tokio::test]
 async fn a_signed_peer_info_is_checked_at_connect() {
     let fake = Fake::new();
-    fake.peer_mode.store(1, Ordering::SeqCst);
     let v = Verifier::connect(gateway(&fake).await, VerifierConfig::with_budget(1))
         .await
         .unwrap();
@@ -990,13 +987,36 @@ async fn a_peer_info_whose_rates_were_changed_after_the_signature_is_refused() {
 }
 
 #[tokio::test]
-async fn an_unsigned_peer_info_is_not_verified_by_the_strict_call() {
+async fn an_unsigned_peer_info_is_refused_everywhere() {
+    // nodo `manager.open_peer` has no fallback: the old unsigned form is refused at connect,
+    // pinned or not, and by every read of the peer info.
     let fake = Fake::new();
+    fake.peer_mode.store(0, Ordering::SeqCst);
+    let error = Verifier::connect(gateway(&fake).await, VerifierConfig::with_budget(1))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            VerifierError::BadPeer(service_library::peer::PeerFault::Unsigned)
+        ),
+        "{error}"
+    );
+    let pinned = gateway(&fake).await.with_peer_id(PEER_ID);
+    let error = Verifier::connect(pinned, VerifierConfig::with_budget(1))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, VerifierError::BadPeer(_)), "{error}");
     assert!(gateway(&fake).await.verified_peer_info().await.is_err());
+    assert!(gateway(&fake).await.peer_info().await.is_err());
+}
+
+#[tokio::test]
+async fn a_peer_info_signed_by_another_key_than_the_pinned_one_is_refused() {
+    let fake = Fake::new();
     let pinned = gateway(&fake).await.with_peer_id("aa".repeat(32));
-    fake.peer_mode.store(1, Ordering::SeqCst);
-    // Signed, but not by the pinned key.
     assert!(pinned.verified_peer_info().await.is_err());
+    assert!(pinned.peer_info().await.is_err());
 }
 
 #[tokio::test]

@@ -28,6 +28,10 @@ pub enum PeerFault {
 /// verifies with a scheme that this library speaks, and its content is a `Peer`. It gives
 /// the signer, which is the `peer_id`, and the `Peer`.
 ///
+/// There is no fallback, as in `open_peer`: a `Peer` with no signature, with a signer that
+/// is not one 32-byte Ed25519 key, or with another scheme is refused ([`PeerFault::Unsigned`]),
+/// and nothing of it is read.
+///
 /// The bibliography is not read: it never makes a reader refuse a message (REASON 2.9), so a
 /// `Peer` that names its documents by id and one that holds them both pass.
 ///
@@ -44,4 +48,56 @@ pub fn verify(signed: &Signed) -> Result<(String, Peer), PeerFault> {
 /// service never signs a peer: this is for tests and tools.
 pub fn sign_with_seed(peer: &Peer, seed: &[u8; 32]) -> Result<Signed, String> {
     signing::seal(seed, peer.encode_to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use celaut_proto::celaut::signed::Body;
+
+    const SEED: [u8; 32] = [7; 32];
+
+    fn peer() -> Peer {
+        Peer {
+            ts: 1_800_000_000,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_signed_peer_verifies_and_gives_its_signer() {
+        let signed = sign_with_seed(&peer(), &SEED).unwrap();
+        let (signer, read) = verify(&signed).unwrap();
+        assert_eq!(read, peer());
+        assert_eq!(Some(signer), signing::signer_hex(&signed));
+    }
+
+    #[test]
+    fn an_unsigned_peer_is_refused() {
+        // The old form: the body names a signer, and there is no signature (no fallback).
+        let signed = Signed {
+            signature: Vec::new(),
+            ..sign_with_seed(&peer(), &SEED).unwrap()
+        };
+        assert_eq!(verify(&signed), Err(PeerFault::Unsigned));
+        // No body at all.
+        assert_eq!(verify(&Signed::default()), Err(PeerFault::Unsigned));
+    }
+
+    #[test]
+    fn a_peer_with_another_scheme_or_a_changed_body_is_refused() {
+        let signed = sign_with_seed(&peer(), &SEED).unwrap();
+        let mut body = Body::decode(signed.body.as_slice()).unwrap();
+        body.scheme.as_mut().unwrap().formal = b"name=other".to_vec();
+        let other = signing::sign_body(&SEED, body.encode_to_vec()).unwrap();
+        assert_eq!(verify(&other), Err(PeerFault::Unsigned));
+
+        let mut body = Body::decode(signed.body.as_slice()).unwrap();
+        body.content = Peer { ts: 1, ..peer() }.encode_to_vec();
+        let changed = Signed {
+            body: body.encode_to_vec(),
+            signature: signed.signature.clone(),
+        };
+        assert_eq!(verify(&changed), Err(PeerFault::Unsigned));
+    }
 }
