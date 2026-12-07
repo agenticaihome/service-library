@@ -13,6 +13,7 @@
 
 pub mod config;
 pub mod counter;
+pub mod descriptors;
 pub mod error;
 pub mod gateway;
 pub mod instance;

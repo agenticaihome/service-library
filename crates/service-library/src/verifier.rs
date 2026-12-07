@@ -353,26 +353,31 @@ impl Verifier {
     /// If the gateway has a pinned `peer_id` ([`Gateway::with_peer_id`]) the node must
     /// advertise that key; else the verifier takes the key that the node advertises.
     pub async fn connect(gateway: Gateway, config: VerifierConfig) -> Result<Self, VerifierError> {
-        let peer = gateway.peer_info().await?;
-        // A node signs its `Peer`: a signature that does not verify is a forgery or a bug, and
-        // the rates and the key in it cannot be trusted. A `Peer` with no signature is read as
-        // before (the key is then only what the node says, unless the service pinned it).
-        if !peer.signature.is_empty() {
-            crate::peer::verify(&peer).map_err(VerifierError::BadPeer)?;
-        }
+        let signed = gateway.signed_peer_info().await?;
+        // A node signs its `Peer` in a `Signed` (nodo `manager.open_peer`): a signature that
+        // does not verify is a forgery or a bug, and the rates and the key in it cannot be
+        // trusted. A `Peer` with no signature is read as before (the key is then unknown,
+        // unless the service pinned it).
+        let (advertised, peer) = if signed.signature.is_empty() {
+            let peer = crate::signing::content(&signed)
+                .ok_or(VerifierError::BadPeer(crate::peer::PeerFault::NotAPeer))?;
+            (String::new(), peer)
+        } else {
+            crate::peer::verify(&signed).map_err(VerifierError::BadPeer)?
+        };
         let rates = Rates::from_peer(&peer).ok_or(VerifierError::NoRates)?;
         let (peer_id, pinned) = match gateway.peer_id() {
             Some(pinned) => {
-                if !peer.public_key.is_empty() && peer.public_key != pinned {
+                if !advertised.is_empty() && advertised != pinned {
                     return Err(VerifierError::IdentityMismatch {
                         pinned: pinned.to_string(),
-                        advertised: peer.public_key,
+                        advertised,
                     });
                 }
                 (pinned.to_string(), true)
             }
-            None if peer.public_key.is_empty() => return Err(VerifierError::NoIdentity),
-            None => (peer.public_key, false),
+            None if advertised.is_empty() => return Err(VerifierError::NoIdentity),
+            None => (advertised, false),
         };
         Ok(Verifier {
             gateway,

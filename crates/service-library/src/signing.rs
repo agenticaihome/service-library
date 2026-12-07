@@ -5,6 +5,9 @@
 //! A second spelling of the key or of the signature is never accepted: it would be a second
 //! identity, or a second proof, for one node.
 
+use celaut_proto::celaut::signed::Body;
+use celaut_proto::celaut::Signed;
+use prost::Message;
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 
 use crate::receipt::{is_hex, normalize_key};
@@ -29,4 +32,96 @@ pub fn sign(seed: &[u8; 32], text: &str) -> Result<(String, String), String> {
     let pair = Ed25519KeyPair::from_seed_unchecked(seed).map_err(|e| e.to_string())?;
     let peer_id = hex::encode(pair.public_key().as_ref());
     Ok((peer_id, hex::encode(pair.sign(text.as_bytes()).as_ref())))
+}
+
+/// The formal of the signature scheme of nodo: the bytes after `=== formal` of
+/// `contract/descriptors/signatures/schemes/ed25519.descriptor` (nodo c2a61f6f).
+pub const SCHEME_FORMAL: &str = "algorithm=eddsa\nclass=signature-scheme\ncontext=none\ncurve=edwards25519\nmessage=as-given\nname=ed25519\nprehash=none\nprivate_key_bytes=32\npublic_key_bytes=32\npublic_key_encoding=hex-lowercase\nsignature_bytes=64\nsignature_encoding=hex-lowercase\nsignature_layout=R||S\nspec=RFC8032\nvariant=pure\nverification=RFC8032-5.1.7";
+
+/// A `Signed` that verifies: the signer (64 lowercase hex digits) and its body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Opened {
+    /// The key that signed the body, in lowercase hex: the `peer_id` of a node.
+    pub signer: String,
+    /// The body, parsed from the exact bytes that were signed.
+    pub body: Body,
+}
+
+/// Whether `signed.signature` verifies over the exact bytes of `signed.body` with the key
+/// of the body (nodo `src/identity/signed.py`: `verify`). A scheme with another formal,
+/// or with an empty one, reads as not signed. `None` if it does not verify.
+pub fn open(signed: &Signed) -> Option<Opened> {
+    if signed.body.is_empty() || signed.signature.is_empty() {
+        return None;
+    }
+    let body = Body::decode(signed.body.as_slice()).ok()?;
+    let scheme = body.scheme.as_ref()?;
+    if body.signer.len() != 32 || scheme.formal != SCHEME_FORMAL.as_bytes() {
+        return None;
+    }
+    UnparsedPublicKey::new(&ED25519, &body.signer)
+        .verify(&signed.body, &signed.signature)
+        .ok()?;
+    Some(Opened {
+        signer: hex::encode(&body.signer),
+        body,
+    })
+}
+
+/// The content of `signed` as an `M`, if `signed` verifies (nodo `signed.py`: `open_signed`).
+/// The bibliography never makes a reader refuse a message (REASON 2.9), so it is not read.
+// TODO(phase3): `open_signed` also refuses a body whose `context` is not the schema of `M`
+// (`schemas.is_schema_of`); that formal is built from the bytes of the contract files
+// (questions_phase2.md, Q1). Until then the context is not checked.
+pub fn open_content<M: Message + Default>(signed: &Signed) -> Option<(Opened, M)> {
+    let opened = open(signed)?;
+    let content = M::decode(opened.body.content.as_slice()).ok()?;
+    Some((opened, content))
+}
+
+/// The content of `signed` as an `M`, with no check of the signature (nodo `signed.py`:
+/// `content`). `None` if the body or the content does not parse.
+pub fn content<M: Message + Default>(signed: &Signed) -> Option<M> {
+    let body = Body::decode(signed.body.as_slice()).ok()?;
+    M::decode(body.content.as_slice()).ok()
+}
+
+/// Sign the bytes of `content` with the Ed25519 key of `seed` in a `Signed` (nodo
+/// `signed.py`: `wrap_with`). A service never signs for a node: this is for tests and tools.
+// TODO(phase3): `wrap_with` also writes the `context` (the schema of the content) and the
+// bibliography of the formals (`signed_bibliography`); this body has neither
+// (questions_phase2.md, Q1). A reader here reads neither.
+pub fn seal(seed: &[u8; 32], content: Vec<u8>) -> Result<Signed, String> {
+    sign_body(seed, body_with_seed(seed, content)?.encode_to_vec())
+}
+
+/// The `Signed.Body` of `content` by the key of `seed`, before it is signed (nodo
+/// `signed.py`: `body_for`, with the TODO of [`seal`]). For tests and tools.
+pub fn body_with_seed(seed: &[u8; 32], content: Vec<u8>) -> Result<Body, String> {
+    let pair = Ed25519KeyPair::from_seed_unchecked(seed).map_err(|e| e.to_string())?;
+    Ok(Body {
+        context: None,
+        signer: pair.public_key().as_ref().to_vec(),
+        scheme: Some(celaut_proto::celaut::Descriptor {
+            tags: vec!["ed25519".to_string()],
+            prose: String::new(),
+            formal: SCHEME_FORMAL.as_bytes().to_vec(),
+        }),
+        content,
+        bibliography: Vec::new(),
+    })
+}
+
+/// A `Signed` of the exact bytes `body` by the key of `seed` (nodo `signed.py`:
+/// `sign_body`). For tests and tools.
+pub fn sign_body(seed: &[u8; 32], body: Vec<u8>) -> Result<Signed, String> {
+    let pair = Ed25519KeyPair::from_seed_unchecked(seed).map_err(|e| e.to_string())?;
+    let signature = pair.sign(&body).as_ref().to_vec();
+    Ok(Signed { body, signature })
+}
+
+/// The signer of `signed` in lowercase hex, with no check (nodo `signed.py`: `signer_hex`).
+pub fn signer_hex(signed: &Signed) -> Option<String> {
+    let body = Body::decode(signed.body.as_slice()).ok()?;
+    (!body.signer.is_empty()).then(|| hex::encode(&body.signer))
 }

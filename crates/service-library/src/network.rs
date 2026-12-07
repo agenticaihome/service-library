@@ -5,14 +5,15 @@
 //! with [`crate::gateway::Gateway::resolve_network`], or asks again for the members of a
 //! domain.
 
-use celaut_proto::celaut::service::{api::Protocol, Network};
-use celaut_proto::celaut::Instance;
+use celaut_proto::celaut::service::Network;
+use celaut_proto::celaut::{Descriptor, Instance, Layer, Policy};
 
 use crate::Error;
 
-/// The `formal` field of a network, built the way nodo does: the lines `key=value` sorted by
-/// key, in UTF-8, joined with `\n`, and nothing else (no final newline). The node compares
-/// this field byte for byte with the one that the service declared.
+/// The value of the domain of a network, built the way nodo does
+/// (`src/utils/network_domain.py`: `encode_value`): the lines `key=value` sorted by key, in
+/// UTF-8, joined with `\n`, and nothing else (no final newline). The node compares this
+/// value byte for byte with the one that the service declared.
 ///
 /// A value that is still `${...}` is refused: the node refuses it too, and the caller must
 /// give the real value. So is a key or a value that cannot be one line, an empty key, or a
@@ -48,39 +49,73 @@ pub fn formal(pairs: &[(&str, &str)]) -> Result<Vec<u8>, Error> {
         .into_bytes())
 }
 
-/// A `Service.Network` for [`crate::gateway::Gateway::resolve_network`]. `protocols` are the
-/// tags of the protocols that the peers must speak, one layer each (`protocol_stack`).
+/// A `Service.Network` for [`crate::gateway::Gateway::resolve_network`]: the domain, a
+/// `Policy` with the value of `pairs` ([`formal`]), and `protocols`, the tags of the
+/// protocols that the peers must speak, one layer each, each above the one before it.
+// TODO(phase3): nodo names the kind of the domain by the formal of a file of
+// `contract/descriptors/networks/` (`network_domain.from_service_json`: `*`, host name,
+// `pow:<chain>`, else `celaut-instances` with the key `name`). This domain has the `tags`
+// and the `prose` and no formal, so a node does not know its kind (questions_phase2.md, Q4).
 pub fn request(
     tags: &[&str],
     prose: &str,
     pairs: &[(&str, &str)],
     protocols: &[&str],
 ) -> Result<Network, Error> {
-    Ok(Network {
-        tags: tags.iter().map(|t| t.to_string()).collect(),
-        prose: prose.to_string(),
-        formal: formal(pairs)?,
-        protocol_stack: protocols
-            .iter()
-            .map(|p| Protocol {
+    let protocol = protocols.iter().rev().fold(Vec::new(), |above, p| {
+        vec![Layer {
+            protocol: Some(Descriptor {
                 tags: vec![p.to_string()],
                 ..Default::default()
-            })
-            .collect(),
+            }),
+            above,
+        }]
+    });
+    Ok(Network {
+        domain: Some(Policy {
+            descriptor: Some(Descriptor {
+                tags: tags.iter().map(|t| t.to_string()).collect(),
+                prose: prose.to_string(),
+                formal: Vec::new(),
+            }),
+            value: formal(pairs)?,
+        }),
+        protocol,
+        policies: Vec::new(),
     })
+}
+
+/// The tags of each layer of the first path of a tree of layers, from its root up (nodo
+/// `src/identity/transport_stack.py`: `layer_paths`, first path).
+fn first_path(layers: &[Layer]) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    let mut next = layers.first();
+    while let Some(layer) = next {
+        out.push(
+            layer
+                .protocol
+                .as_ref()
+                .map(|p| p.tags.clone())
+                .unwrap_or_default(),
+        );
+        next = layer.above.first();
+    }
+    out
 }
 
 /// One port of a member and where to reach it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Slot {
     /// The port inside the member. The caller picks the one of the protocol it needs.
-    pub internal_port: i32,
-    /// The tags of the transport that the member declares for this port (`tcp`, `udp`).
+    pub internal_port: u32,
+    /// The tags of the transport that the member declares for this port (`tcp`, `udp`): the
+    /// tags of the roots of `Slot.protocol` (nodo `transport_stack.transport_tags`).
     /// Empty if the member declares none, or no port of its interface matches.
     pub transport: Vec<String>,
     /// The protocols on the transport that the member declares for this port, bottom to
-    /// top, each layer with its tags (`[["postgresql"]]`). The caller reads the protocol
-    /// here: the number of the port says nothing, because nobody agrees on it.
+    /// top, each layer with its tags (`[["postgresql"]]`): the layers above the root on the
+    /// first path of `Slot.protocol`. The caller reads the protocol here: the number of the
+    /// port says nothing, because nobody agrees on it.
     pub protocol_stack: Vec<Vec<String>>,
     /// The addresses, as `ip:port`. Empty if the node cannot give one.
     pub uris: Vec<String>,
@@ -102,11 +137,20 @@ pub fn slots(instance: &Instance) -> Vec<Slot> {
             Slot {
                 internal_port: s.internal_port,
                 transport: declared
-                    .and_then(|d| d.transport.as_ref())
-                    .map(|t| t.tags.clone())
+                    .map(|d| {
+                        let mut tags: Vec<String> = Vec::new();
+                        for root in &d.protocol {
+                            for tag in root.protocol.iter().flat_map(|p| &p.tags) {
+                                if !tags.contains(tag) {
+                                    tags.push(tag.clone());
+                                }
+                            }
+                        }
+                        tags
+                    })
                     .unwrap_or_default(),
                 protocol_stack: declared
-                    .map(|d| d.protocol_stack.iter().map(|p| p.tags.clone()).collect())
+                    .map(|d| first_path(&d.protocol).into_iter().skip(1).collect())
                     .unwrap_or_default(),
                 uris: s
                     .uri
@@ -163,17 +207,22 @@ mod tests {
 
     #[test]
     fn a_slot_has_the_protocols_that_the_member_declares_for_its_port() {
-        use celaut_proto::celaut::instance::{Uri, UriSlot};
+        use celaut_proto::celaut::instance::UriSlot;
         use celaut_proto::celaut::service::{api::Slot as Declared, Api};
-        let proto = |t: &str| Protocol {
-            tags: vec![t.into()],
-            ..Default::default()
+        use celaut_proto::celaut::Uri;
+        let layer = |t: &str, above: Vec<Layer>| Layer {
+            protocol: Some(Descriptor {
+                tags: vec![t.into()],
+                ..Default::default()
+            }),
+            above,
         };
-        let uri_slot = |port: i32| UriSlot {
+        let uri_slot = |port: u32| UriSlot {
             internal_port: port,
             uri: vec![Uri {
                 ip: "10.0.0.9".into(),
                 port: 40000 + port,
+                ..Default::default()
             }],
         };
         let instance = Instance {
@@ -181,8 +230,7 @@ mod tests {
                 slot: vec![Declared {
                     // Not the usual port: the protocol comes from the declaration.
                     port: 7777,
-                    transport: Some(proto("tcp")),
-                    protocol_stack: vec![proto("postgresql")],
+                    protocol: vec![layer("tcp", vec![layer("postgresql", vec![])])],
                     ..Default::default()
                 }],
                 ..Default::default()
@@ -200,9 +248,14 @@ mod tests {
     #[test]
     fn the_request_has_the_tags_the_body_and_the_protocols() {
         let n = request(&["postgres:x"], "p", &[("a", "1")], &["postgresql"]).unwrap();
-        assert_eq!(n.tags, ["postgres:x"]);
-        assert_eq!(n.prose, "p");
-        assert_eq!(n.formal, b"a=1");
-        assert_eq!(n.protocol_stack[0].tags, ["postgresql"]);
+        let domain = n.domain.unwrap();
+        let kind = domain.descriptor.unwrap();
+        assert_eq!(kind.tags, ["postgres:x"]);
+        assert_eq!(kind.prose, "p");
+        assert_eq!(domain.value, b"a=1");
+        assert_eq!(
+            n.protocol[0].protocol.as_ref().unwrap().tags,
+            ["postgresql"]
+        );
     }
 }

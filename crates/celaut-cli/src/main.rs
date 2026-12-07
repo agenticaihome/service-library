@@ -10,9 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use celaut_proto::celaut::observe_event;
 use celaut_proto::celaut::{
-    Amount, BytesKeyValue, Configuration, EstimatedCost, ServiceInstance as Started,
+    Amount, BytesKeyValue, Configuration, ServiceInstance as Started, Signed,
 };
 use prost::Message;
 use serde_json::{json, Value};
@@ -312,7 +311,7 @@ fn configuration(args: &Args) -> Res<Configuration> {
     Ok(Configuration {
         environment_variables: env,
         initial_mu,
-        offer: None,
+        ..Default::default()
     })
 }
 
@@ -418,6 +417,7 @@ impl Context {
         let initial = dep.configuration.initial_mu.as_ref().map(|a| a.n.as_str());
         let faults = service_library::receipt::check_start(
             receipt,
+            &started.envs_salt,
             self.peer_id.as_deref(),
             &started.token,
             &dep.id,
@@ -574,26 +574,25 @@ fn members(instances: &[celaut_proto::celaut::Instance]) -> Vec<Value> {
 /// What a caller can say of the offer that the node gave, as JSON.
 fn offer_json(checked: &CheckedOffer) -> Value {
     let cost = &checked.cost;
-    let load: serde_json::Map<String, Value> = offer::scarcity_of(cost)
-        .into_iter()
-        .map(|(k, v)| (k, json!(v)))
-        .collect();
+    // TODO(phase3): the load of the offer is the promise `launch-load`, which this library
+    // does not read yet (questions_phase2.md, Q3): `launch_scarcity_ppm` is empty.
+    let load = serde_json::Map::<String, Value>::new();
     let mut answer = json!({
         "promise": cost.valid_until > 0,
         "valid_until": cost.valid_until,
-        "signed": !cost.signature.is_empty(),
+        "signed": !checked.offer.signature.is_empty(),
         "usable": checked.is_usable(),
         "fault": checked.verdict.as_ref().err().map(|e| e.to_string()),
         "launch_scarcity_ppm": load,
     });
     if cost.valid_until > 0 {
-        // The bytes of the EstimatedCost, to give back with `acquire --offer`.
-        answer["hex"] = json!(hex::encode(cost.encode_to_vec()));
+        // The bytes of the Signed offer, to give back with `acquire --offer`.
+        answer["hex"] = json!(hex::encode(checked.offer.encode_to_vec()));
     }
     answer
 }
 
-/// `--offer HEX|@FILE` is an `EstimatedCost` that the caller kept. `--use-offer` asks the
+/// `--offer HEX|@FILE` is a `Signed` `EstimatedCost` that the caller kept. `--use-offer` asks the
 /// node for one now. Either way the offer goes in `Configuration.offer` of `dep` only if the
 /// node would keep its price: it has a `valid_until` that is not past, and the signature of the
 /// node. An offer that the node would ignore is an error, except a node that makes no promise
@@ -613,16 +612,19 @@ async fn attach_offer(args: &Args, gateway: &Gateway, dep: &mut Dep) -> Res<Opti
                     }
                 })?,
             None => hex::decode(source.trim())
-                .map_err(|_| usage("--offer is the hex of an EstimatedCost, or @FILE"))?,
+                .map_err(|_| usage("--offer is the hex of a Signed EstimatedCost, or @FILE"))?,
         };
-        let cost = EstimatedCost::decode(bytes.as_slice())
-            .map_err(|e| usage(format!("--offer is not an EstimatedCost: {e}")))?;
+        let signed = Signed::decode(bytes.as_slice())
+            .map_err(|e| usage(format!("--offer is not a Signed: {e}")))?;
+        let cost = offer::content(&signed)
+            .ok_or_else(|| usage("--offer is not a Signed EstimatedCost".to_string()))?;
         let peer_id = match gateway.peer_id() {
             Some(pinned) => pinned.to_string(),
-            None => gateway.verified_peer_info().await?.public_key,
+            None => gateway.verified_peer_info().await?.0,
         };
         let checked = CheckedOffer {
-            verdict: offer::check(&cost, &peer_id, now),
+            verdict: offer::check(&signed, &peer_id, now).map(|_| ()),
+            offer: signed,
             cost,
             peer_id,
         };
@@ -658,64 +660,17 @@ fn finish_offer(
     Ok(Some(status))
 }
 
-fn mu(a: Option<&Amount>) -> Res<String> {
-    Ok(amount(a)?.to_string())
+/// The tags of the domain of a network (`Service.Network.domain`), for the output.
+fn domain_tags(network: Option<&celaut_proto::celaut::service::Network>) -> Vec<String> {
+    network
+        .and_then(|n| n.domain.as_ref())
+        .and_then(|d| d.descriptor.as_ref())
+        .map(|d| d.tags.clone())
+        .unwrap_or_default()
 }
 
-/// The fields of an event of `observe`, as JSON for a service in any language. The bytes of a
-/// captured frame (`raw_frame`) are left out: a service that needs them reads the stream with
-/// the library.
-fn event_data(payload: &observe_event::Payload) -> Value {
-    use observe_event::Payload;
-    match payload {
-        Payload::Session(s) => json!({
-            "instance_id": s.instance_id,
-            "tag": s.tag,
-            "capture_mode": s.capture_mode,
-            "degraded_reason": s.degraded_reason,
-            "link_type": s.link_type,
-            "snaplen": s.snaplen,
-            "balance": s.balance,
-        }),
-        Payload::Metrics(m) => json!({
-            "alive": m.alive,
-            "cpu_percent": m.cpu_percent,
-            "mem_bytes": m.mem_bytes,
-            "mem_peak_bytes": m.mem_peak_bytes,
-            "disk_read_bytes": m.disk_read_bytes,
-            "disk_write_bytes": m.disk_write_bytes,
-            "net_rx_bytes": m.net_rx_bytes,
-            "net_tx_bytes": m.net_tx_bytes,
-            "net_rx_packets": m.net_rx_packets,
-            "net_tx_packets": m.net_tx_packets,
-            "balance": m.balance,
-        }),
-        Payload::Packet(p) => json!({
-            "direction": p.direction,
-            "transport": p.transport,
-            "protocol": p.protocol,
-            "tcp_flags": p.tcp_flags,
-            "src": p.src,
-            "dst": p.dst,
-            "frame_len": p.frame_len,
-            "peer_kind": p.peer_kind,
-            "peer_instance_id": p.peer_instance_id,
-            "peer_tag": p.peer_tag,
-            "peer_relationship": p.peer_relationship,
-            "peer_host": p.peer_host,
-            "source": p.source,
-            "frame_timestamp": p.frame_timestamp,
-        }),
-        Payload::Notice(n) => json!({ "message": n.message, "degraded": n.degraded }),
-        Payload::Receipt(r) => json!({
-            "kind": r.kind,
-            "plane": r.plane,
-            "seq": r.seq,
-            "coverage": r.coverage,
-            "capture_mode": r.capture_mode,
-            "degraded_reason": r.degraded_reason,
-        }),
-    }
+fn mu(a: Option<&Amount>) -> Res<String> {
+    Ok(amount(a)?.to_string())
 }
 
 async fn run(args: Args) -> Res<Value> {
@@ -745,7 +700,7 @@ async fn run(args: Args) -> Res<Value> {
                         .filter_map(|i| grpc_uri(i).ok())
                         .collect();
                     json!({
-                        "tags": n.tags,
+                        "tags": domain_tags(n.network.as_ref()),
                         "peers": peers,
                         "members": members(&n.peer_instances),
                     })
@@ -1017,7 +972,7 @@ async fn run(args: Args) -> Res<Value> {
         "metrics" => {
             let token = ctx.token(args.lease()?)?;
             let m = ctx.gateway()?.metrics(&token).await?;
-            Ok(json!({ "balance_mu": mu(m.balance.as_ref())?, "suspended": m.suspended }))
+            Ok(json!({ "balance_mu": mu(m.balance.as_ref())?, "hibernated": m.hibernated }))
         }
         "verify" => {
             let budget = args.number::<u128>("budget")?.ok_or_else(|| {
@@ -1104,7 +1059,7 @@ async fn run(args: Args) -> Res<Value> {
                 .collect();
             let (spent, left) = verifier.budget();
             Ok(json!({
-                "account_ref": read.statement.account_ref,
+                "account_ref": service_library::statement::hex_of(&read.statement.account_ref),
                 "balance_mu": read.balance.to_string(),
                 "head": { "seq": read.head.seq, "hash": read.head.hash },
                 // What `--head` takes in the next read.
@@ -1125,7 +1080,7 @@ async fn run(args: Args) -> Res<Value> {
                 .parse()
                 .map_err(|_| usage(format!("{text:?} is not a number of MU")))?;
             let out = ctx.gateway()?.modify_deposit(&token, difference).await?;
-            Ok(json!({ "success": out.success, "message": out.message }))
+            Ok(json!({ "success": out.accepted, "message": out.reason }))
         }
         "tunnel" => {
             let token = ctx.token(args.lease()?)?;
@@ -1149,13 +1104,10 @@ async fn run(args: Args) -> Res<Value> {
             let mut observation = ctx.gateway()?.observe(&token, options).await?;
             let mut out = tokio::io::stdout();
             while let Some(event) = observation.events.recv().await {
+                // TODO(phase3): the events are `celaut.observe.ObserveEvent`, which this
+                // library does not read yet (questions_phase2.md, Q2).
                 let event = event?;
-                let line = json!({
-                    "time": event.time,
-                    "kind": event.kind,
-                    "data": event.payload.as_ref().map(event_data),
-                    "payload": event.payload.map(|p| format!("{p:?}")),
-                });
+                let line = json!({ "event": hex::encode(&event) });
                 out.write_all(format!("{line}\n").as_bytes()).await?;
                 out.flush().await?;
             }
@@ -1228,7 +1180,7 @@ async fn run(args: Args) -> Res<Value> {
             )?;
             let resolved = ctx.gateway()?.resolve_network(request).await?;
             Ok(json!({
-                "tags": resolved.tags,
+                "tags": domain_tags(resolved.network.as_ref()),
                 "peers": members(&resolved.peer_instances),
             }))
         }
@@ -1237,11 +1189,10 @@ async fn run(args: Args) -> Res<Value> {
                 .value("client-id")
                 .ok_or_else(|| usage("chat needs --client-id"))?;
             let body = args.words[1..].join(" ");
-            let ack = ctx
-                .gateway()?
+            ctx.gateway()?
                 .chat(client_id, &body, args.value("conversation"))
                 .await?;
-            Ok(json!({ "stored": ack.stored, "reason": ack.reason }))
+            Ok(json!({ "stored": true }))
         }
         other => Err(usage(format!("{other:?} is not a command (see --help)"))),
     }
