@@ -125,3 +125,35 @@ pub fn signer_hex(signed: &Signed) -> Option<String> {
     let body = Body::decode(signed.body.as_slice()).ok()?;
     (!body.signer.is_empty()).then(|| hex::encode(&body.signer))
 }
+
+/// Why bytes are not read as a message whose hash covers its encoding ([`decode_exact`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ExactFault {
+    /// The bytes do not parse as the message.
+    #[error("the bytes do not parse as the message")]
+    NotParsed,
+    /// The bytes are not the encoding of the message that this library reads from them: they
+    /// hold fields that it does not know (or an encoding that is not the canonical one).
+    #[error(
+        "the message holds fields that this library does not know (or is not in its \
+         canonical encoding): its hash cannot be computed as the node computes it"
+    )]
+    UnknownFields,
+}
+
+/// `M` from `bytes`, for a message whose hash is the hash of its canonical encoding.
+///
+/// nodo hashes `SerializeToString(deterministic=True)` of the message that it parsed
+/// (`ledger.message_hash`, `fault_proofs.digest`), and protobuf keeps the fields that the
+/// node does not know in that encoding; prost drops them, so the hash here would be another
+/// one. Such a message is refused, not hashed differently: the bytes must be exactly the
+/// encoding of the message that is read from them. The messages that are read this way
+/// (`BalanceMovement`, `FaultEvidence` and the messages inside them) have no map and no
+/// `oneof`, so their canonical encoding is one, here and in nodo.
+pub fn decode_exact<M: Message + Default>(bytes: &[u8]) -> Result<M, ExactFault> {
+    let message = M::decode(bytes).map_err(|_| ExactFault::NotParsed)?;
+    if message.encoded_len() != bytes.len() || message.encode_to_vec() != bytes {
+        return Err(ExactFault::UnknownFields);
+    }
+    Ok(message)
+}

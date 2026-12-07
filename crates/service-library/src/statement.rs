@@ -111,13 +111,43 @@ fn amount_text(amount: &Option<Amount>) -> &str {
 
 /// The hash of a movement (`ledger.message_hash`): blake2b-256 of `celaut-balance-movement:`
 /// and the canonical encoding of the movement, with its `prev_hash`.
-// TODO(phase3): nodo hashes `SerializeToString(deterministic=True)` of the movement that it
-// parsed, which keeps fields that it does not know; prost drops them, so a movement with
-// unknown fields hashes differently here (questions_phase2.md, Q5).
+///
+/// nodo hashes the encoding of the movement that it parsed, with the fields that it does not
+/// know; prost drops them. So a movement read from bytes is hashed here only if it holds no
+/// such field ([`crate::signing::decode_exact`]): [`verify`] refuses a statement with one
+/// ([`exact_movements`]).
 pub fn movement_hash(m: &BalanceMovement) -> String {
     let mut data = MOVEMENT_PREFIX.as_bytes().to_vec();
     data.extend(m.encode_to_vec());
     blake2b_256_hex(&data)
+}
+
+/// The movements of a `BalanceStatement` (field 8) as the bytes that came, one per movement.
+/// A message field and a bytes field have the same wire form, so prost reads them as given.
+#[derive(Clone, PartialEq, Message)]
+struct RawMovements {
+    #[prost(bytes = "vec", repeated, tag = "8")]
+    movements: Vec<Vec<u8>>,
+}
+
+/// Every movement of the statement in `signed`, read from its exact bytes
+/// ([`crate::signing::decode_exact`]). A movement whose bytes hold fields that this library
+/// does not know is refused: nodo would hash those fields ([`movement_hash`]), so a hash
+/// here would be another one, and the chain would read as broken for a wrong reason.
+pub fn exact_movements(signed: &Signed) -> Result<Vec<BalanceMovement>, StatementError> {
+    let content = celaut_proto::celaut::signed::Body::decode(signed.body.as_slice())
+        .map(|body| body.content)
+        .or_else(|_| invalid("the answer is not a Signed BalanceStatement"))?;
+    let raw = RawMovements::decode(content.as_slice())
+        .or_else(|_| invalid("the answer is not a Signed BalanceStatement"))?;
+    raw.movements
+        .iter()
+        .enumerate()
+        .map(|(i, bytes)| {
+            crate::signing::decode_exact::<BalanceMovement>(bytes)
+                .or_else(|e| invalid(format!("movement {i}: {e}")))
+        })
+        .collect()
 }
 
 /// The `BalanceStatement` in `signed`, if `peer_id` signed it, else `None`
@@ -656,6 +686,8 @@ pub fn verify(
             answer.ts
         ));
     }
+    // The hash of a movement covers its exact encoding: one with unknown fields is refused.
+    exact_movements(signed)?;
     let balance = parse_amount("the balance", &answer.balance)?;
     let movements = check_chain(request, &answer)?;
     check_head(&answer, &movements, balance, kept)?;

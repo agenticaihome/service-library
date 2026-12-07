@@ -32,12 +32,24 @@ fn blake2b_256(data: &[u8]) -> [u8; 32] {
 /// The digest of a `FaultEvidence` (`fault_proofs.digest`): Blake2b-256 hex of its
 /// canonical encoding. The signed messages are bytes that do not change, so two copies of
 /// the same evidence have the same digest.
+///
+/// This is for an evidence that was built here. An evidence that came as bytes (the
+/// `content` of an opinion) is read with [`read_evidence`], which refuses fields that this
+/// library does not know.
 // TODO(bibliography-scope): which documents a `FaultEvidence` and its `Signed` messages
 // carry is not decided (questions_phase2.md, B1); this digest is over the bytes as given.
-// TODO(phase3): nodo encodes `deterministic=True` the message that it parsed, with the
-// fields that it does not know; prost drops them (questions_phase2.md, Q5).
 pub fn evidence_digest(e: &FaultEvidence) -> String {
     hex::encode(blake2b_256(&e.encode_to_vec()))
+}
+
+/// A `FaultEvidence` from its bytes (the `content` of a fault report) and its digest
+/// ([`evidence_digest`], `fault_proofs.digest`). nodo digests the encoding of the evidence
+/// that it parsed, with the fields that it does not know; prost drops them, so an evidence
+/// with such a field is refused ([`signing::ExactFault::UnknownFields`]), not digested
+/// differently.
+pub fn read_evidence(bytes: &[u8]) -> Result<(FaultEvidence, String), signing::ExactFault> {
+    let evidence = signing::decode_exact::<FaultEvidence>(bytes)?;
+    Ok((evidence, hex::encode(blake2b_256(bytes))))
 }
 
 /// The number of leading zero bits of `raw` (`offchain_proof.zero_bits`).
@@ -93,4 +105,56 @@ pub fn sign_with_seed(
         nonce += 1;
     };
     signing::sign_body(seed, raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use celaut_proto::celaut::Descriptor;
+
+    fn evidence() -> FaultEvidence {
+        FaultEvidence {
+            reason: Some(Descriptor {
+                tags: vec!["fault".to_string()],
+                prose: String::new(),
+                formal: b"name=fault".to_vec(),
+            }),
+            evidence: vec![signing::seal(&[7; 32], b"message".to_vec()).unwrap()],
+        }
+    }
+
+    #[test]
+    fn an_evidence_read_from_its_bytes_has_the_digest_of_those_bytes() {
+        let bytes = evidence().encode_to_vec();
+        let (read, digest) = read_evidence(&bytes).unwrap();
+        assert_eq!(read, evidence());
+        assert_eq!(digest, evidence_digest(&evidence()));
+    }
+
+    #[test]
+    fn an_evidence_with_a_field_that_this_library_does_not_know_is_refused() {
+        // Field 2 is not in `FaultEvidence`: nodo digests it, prost drops it.
+        let mut bytes = evidence().encode_to_vec();
+        bytes.extend([0x10, 0x01]);
+        assert_eq!(
+            read_evidence(&bytes),
+            Err(signing::ExactFault::UnknownFields)
+        );
+        // Field 4 (bytes) of a `Signed` inside it.
+        let mut signed = evidence().evidence[0].encode_to_vec();
+        signed.extend([0x22, 0x01, 0x00]);
+        let mut bytes = FaultEvidence {
+            evidence: vec![],
+            ..evidence()
+        }
+        .encode_to_vec();
+        prost::encoding::encode_key(3, prost::encoding::WireType::LengthDelimited, &mut bytes);
+        prost::encoding::encode_varint(signed.len() as u64, &mut bytes);
+        bytes.extend(signed);
+        assert_eq!(
+            read_evidence(&bytes),
+            Err(signing::ExactFault::UnknownFields)
+        );
+        assert_eq!(read_evidence(b"\xff"), Err(signing::ExactFault::NotParsed));
+    }
 }

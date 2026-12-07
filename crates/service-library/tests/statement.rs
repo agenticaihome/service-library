@@ -666,3 +666,99 @@ fn the_request_is_built_with_all_the_fields() {
     bad.to_seq = 2;
     assert!(matches!(bad.check(), Err(StatementError::BadRequest(_))));
 }
+
+/// `s` signed by SEED, with its movements written after the other fields, each as the
+/// bytes that `raw` gives for it (the canonical encoding, or with more fields).
+fn signed_with_raw_movements(
+    s: &BalanceStatement,
+    raw: impl Fn(usize, &celaut_proto::celaut::BalanceMovement) -> Vec<u8>,
+) -> Signed {
+    use prost::encoding::{encode_key, encode_varint, WireType};
+    let mut content = BalanceStatement {
+        movements: vec![],
+        ..s.clone()
+    }
+    .encode_to_vec();
+    for (i, m) in s.movements.iter().enumerate() {
+        let bytes = raw(i, m);
+        encode_key(8, WireType::LengthDelimited, &mut content);
+        encode_varint(bytes.len() as u64, &mut content);
+        content.extend(bytes);
+    }
+    let body = service_library::signing::body_with_seed(&SEED, content).unwrap();
+    service_library::signing::sign_body(&SEED, body.encode_to_vec()).unwrap()
+}
+
+#[test]
+fn the_movements_are_read_from_their_exact_bytes() {
+    // The movements after the other fields: another order of the statement, the same bytes
+    // for each movement, so the same hashes. It verifies.
+    let s = signed_with_raw_movements(&unsigned(), |_, m| m.encode_to_vec());
+    let v = statement::verify(&request(), PEER_ID, &s, None, NOW).unwrap();
+    assert_eq!(v.movements.len(), 4);
+    assert_eq!(
+        statement::exact_movements(&s).unwrap(),
+        unsigned().movements
+    );
+}
+
+#[test]
+fn a_movement_with_a_field_that_this_library_does_not_know_is_refused() {
+    // Field 99 (varint 1) in the second movement: nodo hashes it, prost drops it.
+    let s = signed_with_raw_movements(&unsigned(), |i, m| {
+        let mut bytes = m.encode_to_vec();
+        if i == 1 {
+            bytes.extend([0x98, 0x06, 0x01]);
+        }
+        bytes
+    });
+    let error = statement::verify(&request(), PEER_ID, &s, None, NOW).unwrap_err();
+    assert!(error.may_have_charged());
+    let text = error.to_string();
+    assert!(
+        text.contains("movement 1") && text.contains("does not know"),
+        "{text}"
+    );
+    assert!(statement::exact_movements(&s).is_err());
+}
+
+/// The movement `m` with `extra` at the end of its `Amount` (field 3), in field order.
+fn with_extra_in_amount(m: &celaut_proto::celaut::BalanceMovement, extra: &[u8]) -> Vec<u8> {
+    use celaut_proto::celaut::BalanceMovement;
+    use prost::encoding::{encode_key, encode_varint, WireType};
+    let mut amount = m.amount.clone().unwrap_or_default().encode_to_vec();
+    amount.extend(extra);
+    let mut bytes = BalanceMovement {
+        seq: m.seq,
+        ts: m.ts,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    encode_key(3, WireType::LengthDelimited, &mut bytes);
+    encode_varint(amount.len() as u64, &mut bytes);
+    bytes.extend(amount);
+    bytes.extend(
+        BalanceMovement {
+            seq: 0,
+            ts: 0,
+            amount: None,
+            ..m.clone()
+        }
+        .encode_to_vec(),
+    );
+    bytes
+}
+
+#[test]
+fn a_movement_with_an_unknown_field_inside_its_amount_is_refused() {
+    // Written field by field with nothing more, the movement is its canonical encoding.
+    let m = &unsigned().movements[0];
+    assert_eq!(with_extra_in_amount(m, &[]), m.encode_to_vec());
+    // Field 2 (varint 1) inside the `Amount` of the first movement.
+    let s = signed_with_raw_movements(&unsigned(), |i, m| match i {
+        0 => with_extra_in_amount(m, &[0x10, 0x01]),
+        _ => m.encode_to_vec(),
+    });
+    let error = statement::verify(&request(), PEER_ID, &s, None, NOW).unwrap_err();
+    assert!(error.to_string().contains("movement 0"), "{error}");
+}
