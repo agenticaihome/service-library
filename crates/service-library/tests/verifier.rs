@@ -16,18 +16,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bee_rpc::buffer::Buffer;
 use bee_rpc::frame::{serialize_part, ParseOptions, Parser, Part};
-use celaut_proto::celaut::instance::{Uri, UriSlot};
+use celaut_proto::celaut::instance::UriSlot;
 use celaut_proto::celaut::service::{api::Slot, Api};
 use celaut_proto::celaut::{
-    Amount, AmountKeyValue, BalanceMovement, BalanceStatement, BalanceStatementRequest, Instance,
-    Peer, Refund, ServiceInstance, TokenMessage,
+    Amount, BalanceMovement, BalanceStatement, BalanceStatementRequest, Descriptor, Instance, Peer,
+    Policy, Rate, Refund, ServiceInstance, Signed, TokenMessage, Uri,
 };
 use prost::Message;
+use service_library::descriptors;
 use service_library::gateway::Gateway;
 use service_library::manager::{DependencyManager, Limits};
 use service_library::statement::{
-    self, account_ref, genesis_hash, instance_ref, movement_hash, Rates, StatementError,
-    StatementRequest,
+    self, account_ref, genesis_hash, hex_of, instance_ref, movement_hash, to_hash, Rates,
+    StatementError, StatementRequest,
 };
 use service_library::verifier::{
     AccountState, Expectation, Finding, RefusalKind, Verifier, VerifierConfig, VerifierError,
@@ -73,7 +74,7 @@ fn bound(child: &str) -> Mv {
         kind: "child_bound",
         amount: 0,
         instance_ref: child.to_string(),
-        detail: format!(r#"{{"service_id":"{}","starts_seq":"1"}}"#, "ab".repeat(32)),
+        detail: format!("service_id={}\nstarts_seq=1\n", "ab".repeat(32)),
     }
 }
 
@@ -86,8 +87,35 @@ fn refund(n: i128, detail: &str) -> Mv {
 
 fn stop(reason: &str, leftover: u128) -> Mv {
     Mv {
-        detail: format!(r#"{{"leftover":"{leftover}","reason":"{reason}"}}"#),
+        detail: format!("leftover={leftover}\nreason={reason}\n"),
         ..mv("stop", 0)
+    }
+}
+
+/// The kind of a movement of the script: the formal of `balance_movements/<kind>` (with `-`
+/// for `_`) and the value `detail`.
+fn kind_policy(kind: &str, detail: &str) -> Option<Policy> {
+    let stem = kind.replace('_', "-");
+    let formal = descriptors::MOVEMENT_KINDS
+        .iter()
+        .find(|(s, _)| *s == stem)
+        .map_or(kind, |(_, f)| f);
+    Some(Policy {
+        descriptor: Some(Descriptor {
+            formal: formal.as_bytes().to_vec(),
+            ..Default::default()
+        }),
+        value: detail.as_bytes().to_vec(),
+    })
+}
+
+/// `signed` with `content` in its body and the signature of the old body.
+fn changed(signed: &Signed, content: Vec<u8>) -> Signed {
+    let mut body = celaut_proto::celaut::signed::Body::decode(signed.body.as_slice()).unwrap();
+    body.content = content;
+    Signed {
+        body: body.encode_to_vec(),
+        signature: signed.signature.clone(),
     }
 }
 
@@ -173,18 +201,24 @@ impl Fake {
         self.reads.lock().unwrap().clone()
     }
 
-    fn peer(&self) -> Peer {
-        let rate = |key: &str, n: &str| AmountKeyValue {
-            key: key.into(),
+    /// The `Peer` of the node in a `Signed`: with no signature and the key `self.key` as the
+    /// signer of the body (mode 0), signed with `SEED` (mode 1), or signed and then with
+    /// other rates (mode 2).
+    fn peer(&self) -> Signed {
+        let rate = |formal: &str, n: &str| Rate {
+            descriptor: Some(Descriptor {
+                formal: formal.as_bytes().to_vec(),
+                ..Default::default()
+            }),
             value: Some(Amount { n: n.into() }),
+            ..Default::default()
         };
         let mut peer = Peer {
-            public_key: self.key.lock().unwrap().clone(),
-            signature_scheme: Some(service_library::receipt::receipt_scheme()),
+            ts: 1_800_000_000,
             rates: if self.rates {
                 vec![
-                    rate("statement_query_mu", "100"),
-                    rate("statement_row_mu", "1"),
+                    rate(descriptors::STATEMENT_QUERY_RATE, "100"),
+                    rate(descriptors::STATEMENT_ROW_RATE, "1"),
                 ]
             } else {
                 vec![]
@@ -192,31 +226,47 @@ impl Fake {
             ..Default::default()
         };
         let mode = self.peer_mode.load(Ordering::SeqCst);
-        if mode > 0 {
-            service_library::peer::sign_with_seed(&mut peer, 1_800_000_000, &SEED).unwrap();
+        if mode == 0 {
+            let mut body =
+                service_library::signing::body_with_seed(&SEED, peer.encode_to_vec()).unwrap();
+            body.signer = hex::decode(self.key.lock().unwrap().as_str()).unwrap_or_default();
+            return Signed {
+                body: body.encode_to_vec(),
+                signature: Vec::new(),
+            };
         }
+        let signed = service_library::peer::sign_with_seed(&peer, &SEED).unwrap();
         if mode == 2 {
             peer.rates[0].value = Some(Amount { n: "1".into() });
+            return changed(&signed, peer.encode_to_vec());
         }
-        peer
+        signed
     }
 
-    fn statement(
-        &self,
-        request: &BalanceStatementRequest,
-        now: i64,
-    ) -> Result<BalanceStatement, Status> {
-        let key = if request.instance_ref.is_empty() {
+    fn statement(&self, request: &BalanceStatementRequest, now: i64) -> Result<Signed, Status> {
+        let request_ref = hex_of(&request.instance_ref);
+        let key = if request_ref.is_empty() {
             format!("token:{}", request.token)
         } else {
-            format!("ref:{}", request.instance_ref)
+            format!("ref:{request_ref}")
         };
+        // The setting `remaining-hops` of the request (`policies.received_hops`).
+        let hops = request
+            .policies
+            .iter()
+            .find(|p| {
+                p.descriptor.as_ref().map(|d| d.formal.as_slice())
+                    == Some(descriptors::REMAINING_HOPS.as_bytes())
+            })
+            .and_then(|p| String::from_utf8(p.value.clone()).ok())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
         self.reads.lock().unwrap().push(Read {
             token: request.token.clone(),
-            instance_ref: request.instance_ref.clone(),
+            instance_ref: request_ref.clone(),
             from_seq: request.from_seq,
             to_seq: request.to_seq,
-            hops: request.remaining_hops.unwrap_or(0),
+            hops,
         });
         let mode = self
             .modes
@@ -237,10 +287,10 @@ impl Fake {
             .get(&key)
             .cloned()
             .ok_or_else(|| Status::not_found("no such account"))?;
-        let account = if request.instance_ref.is_empty() {
+        let account = if request_ref.is_empty() {
             account_ref(&request.token)
         } else {
-            account_ref(&format!("descendant:{}", request.instance_ref))
+            account_ref(&format!("descendant:{request_ref}"))
         };
         // The whole chain, then the rows that the range asks for.
         let mut prev = genesis_hash(&account);
@@ -248,21 +298,19 @@ impl Fake {
         let mut all = Vec::new();
         for (i, m) in script.iter().enumerate() {
             balance += m.amount;
-            let mut row = BalanceMovement {
+            let row = BalanceMovement {
                 seq: i as u64 + 1,
-                ts: self.base_ts + i as i64,
+                ts: (self.base_ts + i as i64) as u64,
                 amount: Some(Amount {
                     n: m.amount.to_string(),
                 }),
                 balance_after: Some(Amount {
                     n: balance.to_string(),
                 }),
-                kind: m.kind.into(),
-                instance_ref: m.instance_ref.clone(),
-                detail: m.detail.clone(),
-                prev_hash: prev.clone(),
+                kind: kind_policy(m.kind, &m.detail),
+                instance_ref: to_hash(&m.instance_ref),
+                prev_hash: to_hash(&prev),
             };
-            row.prev_hash = prev.clone();
             prev = movement_hash(&row);
             all.push(row);
         }
@@ -280,7 +328,7 @@ impl Fake {
             })
             .collect();
         let mut s = BalanceStatement {
-            account_ref: account,
+            account_ref: to_hash(&account),
             from_seq: request.from_seq,
             to_seq: request.to_seq,
             movements: rows,
@@ -288,24 +336,26 @@ impl Fake {
                 n: balance.to_string(),
             }),
             head_seq,
-            head_hash,
+            head_hash: to_hash(&head_hash),
             oldest_seq: if head_seq == 0 { 0 } else { 1 },
             retention_days: 0,
-            ts: now,
-            signature: String::new(),
+            ts: now as u64,
             relayed: false,
-            service_id: if request.instance_ref.is_empty() {
-                String::new()
+            service_id: if request_ref.is_empty() {
+                None
             } else {
-                "ab".repeat(32)
+                to_hash(&"ab".repeat(32))
             },
             instance_ref: request.instance_ref.clone(),
+            receipts: Vec::new(),
         };
-        statement::sign_with_seed(&mut s, &SEED).unwrap();
+        let (_, signed) = statement::sign_with_seed(&s, &SEED).unwrap();
         if mode == Mode::BadSignature {
-            s.ts += 1; // the digest no longer matches the signature
+            // The signed bytes are no longer the bytes of the content.
+            s.ts += 1;
+            return Ok(changed(&signed, s.encode_to_vec()));
         }
-        Ok(s)
+        Ok(signed)
     }
 }
 
@@ -359,6 +409,7 @@ impl tonic::server::StreamingService<Buffer> for Method {
                         uri: vec![Uri {
                             ip: "10.0.0.1".into(),
                             port: 8000,
+                            ..Default::default()
                         }],
                     };
                     Ok(ServiceInstance {
@@ -383,10 +434,7 @@ impl tonic::server::StreamingService<Buffer> for Method {
                     let wrote = fake.ledger_refund.lock().unwrap().unwrap_or(said);
                     fake.push(
                         &format!("token:{token}"),
-                        vec![
-                            refund(wrote as i128, r#"{"to":"father"}"#),
-                            stop("manual_kill", 0),
-                        ],
+                        vec![refund(wrote as i128, "to=father\n"), stop("manual_kill", 0)],
                     );
                     Ok(Refund {
                         amount: Some(Amount {
@@ -926,8 +974,8 @@ async fn a_signed_peer_info_is_checked_at_connect() {
         .unwrap();
     assert!(!v.identity_pinned());
     // The same call, strict: it needs a signature that verifies.
-    let peer = gateway(&fake).await.verified_peer_info().await.unwrap();
-    assert_eq!(peer.public_key, PEER_ID);
+    let (peer_id, _) = gateway(&fake).await.verified_peer_info().await.unwrap();
+    assert_eq!(peer_id, PEER_ID);
 }
 
 #[tokio::test]

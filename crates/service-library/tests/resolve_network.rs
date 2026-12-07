@@ -10,9 +10,9 @@ use std::task::{Context, Poll};
 use bee_rpc::buffer::Buffer;
 use bee_rpc::frame::{serialize_part, ParseOptions, Parser, Part};
 use celaut_proto::celaut::configuration_file::NetworkResolution;
-use celaut_proto::celaut::instance::{Uri, UriSlot};
+use celaut_proto::celaut::instance::UriSlot;
 use celaut_proto::celaut::service::Network;
-use celaut_proto::celaut::Instance;
+use celaut_proto::celaut::{Instance, Uri};
 use prost::Message;
 use service_library::gateway::Gateway;
 use service_library::network;
@@ -26,7 +26,8 @@ type Reply = Pin<Box<dyn Stream<Item = Result<Buffer, Status>> + Send>>;
 
 /// Why the node refuses `network`, or nothing if it fits the declaration.
 fn refusal(network: &Network) -> Option<&'static str> {
-    let body = String::from_utf8(network.formal.clone()).ok()?;
+    let value = network.domain.as_ref().map(|d| d.value.clone())?;
+    let body = String::from_utf8(value).ok()?;
     let get = |key: &str| {
         body.lines()
             .find_map(|l| l.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
@@ -44,11 +45,12 @@ fn refusal(network: &Network) -> Option<&'static str> {
 }
 
 fn member() -> Instance {
-    let slot = |port: i32, host: &str| UriSlot {
+    let slot = |port: u32, host: &str| UriSlot {
         internal_port: port,
         uri: vec![Uri {
             ip: host.into(),
             port,
+            ..Default::default()
         }],
     };
     // No gRPC slot: this member speaks postgresql, and has a second port.
@@ -99,7 +101,7 @@ impl tonic::server::StreamingService<Buffer> for Method {
                 return;
             }
             let answer = NetworkResolution {
-                tags: network.tags,
+                network: Some(network),
                 peer_instances: vec![member()],
             };
             for b in serialize_part(&Part::new(1, answer.encode_to_vec())) {
@@ -165,7 +167,13 @@ async fn a_request_that_fits_is_answered_with_every_port() {
     let mut pairs = FIXED.to_vec();
     pairs.push(("db.cluster", "abc"));
     let resolved = g.resolve_network(ask(&pairs)).await.unwrap();
-    assert_eq!(resolved.tags, ["postgres:personal-nutrition"]);
+    let tags = resolved
+        .network
+        .and_then(|n| n.domain)
+        .and_then(|d| d.descriptor)
+        .map(|d| d.tags)
+        .unwrap_or_default();
+    assert_eq!(tags, ["postgres:personal-nutrition"]);
     let slots = network::slots(&resolved.peer_instances[0]);
     let ports: Vec<_> = slots.iter().map(|s| s.internal_port).collect();
     assert_eq!(ports, [5432, 9187]);
@@ -205,7 +213,8 @@ async fn a_variable_that_is_not_filled_never_reaches_the_node() {
     // And if a caller builds the body by hand, the node refuses it.
     let g = gateway().await;
     let mut raw = ask(&FIXED);
-    raw.formal = b"db.cluster=${X}\ndb.engine=postgresql\ndb.schema=personal-nutrition".to_vec();
+    raw.domain.as_mut().unwrap().value =
+        b"db.cluster=${X}\ndb.engine=postgresql\ndb.schema=personal-nutrition".to_vec();
     let e = g.resolve_network(raw).await.unwrap_err();
     assert!(e.to_string().contains("unfilled variable"), "{e}");
 }
