@@ -37,8 +37,13 @@ fn blake2b_256(data: &[u8]) -> [u8; 32] {
 /// This is for an evidence that was built here. An evidence that came as bytes (the
 /// `content` of an opinion) is read with [`read_evidence`], which refuses fields that this
 /// library does not know.
-// TODO(bibliography-scope): which documents a `FaultEvidence` and its `Signed` messages
-// carry is not decided (questions_phase2.md, B1); this digest is over the bytes as given.
+///
+/// The writer of each `Signed` message selects its bibliography and may leave it out
+/// (REASON 2.9, as a Peer, nodo#702). The digest is over the bytes as given, so an evidence
+/// whose messages carry the whole bibliography and one whose messages were signed with none
+/// are two evidences with two digests, and both are proven the same way. A message whose
+/// bibliography was taken out after it was signed does not verify
+/// ([`signing::SignedFault::NotVerifiable`]): nodo `fault_proofs.check` proves nothing with it.
 pub fn evidence_digest(e: &FaultEvidence) -> String {
     hex::encode(blake2b_256(&e.encode_to_vec()))
 }

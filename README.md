@@ -98,9 +98,19 @@ the documents of the language (`crates/service-library/contract/`), as nodo buil
 message whose hash covers its encoding is read with `signing::decode_exact`: unknown fields
 and a second encoding of the same message are refused (`ExactFault`).
 
+The writer of a signed receipt, statement or message of a `FaultEvidence` selects its
+bibliography (`Signed.Body.bibliography`, REASON 2.9) and may leave it out, as a Peer leaves
+out its documents (nodo#702); `Service.bibliography` stays complete. The signature and every
+hash cover the body as it is: a body signed with no bibliography verifies and has its own
+hash, and to compute the hash of the body that nodo writes the writer must hold the whole
+bibliography (`signing::body_with_bibliography`). A bibliography taken out after signing is
+not a crash and not a silent accept: `signing::check` gives `SignedFault::NotVerifiable`,
+and nodo refuses the same message. `tests/bibliography.rs` checks the three forms against
+nodo (`node_bibliography.json`).
+
 `crates/service-library/tests/data/gen_node_vectors.py` runs the real functions of nodo
 (`/path/to/nodo/venv/bin/python`, from the nodo directory) with the fixed key `000102..1f` and
-writes `node_vectors.json` and `node_receipts.json`: each `Signed` as protobuf bytes, with its
+writes `node_vectors.json`, `node_receipts.json` and `node_bibliography.json`: each `Signed` as protobuf bytes, with its
 digests. `tests/node_vectors.rs` opens them with the library and verifies the signatures that
 Python made. A change of a field number, of a schema or of a formal fails there.
 

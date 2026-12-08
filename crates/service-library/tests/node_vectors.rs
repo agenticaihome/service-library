@@ -495,8 +495,6 @@ fn a_peer_with_documents_by_id_verifies() {
 /// integer proves nothing (`fault_proofs.check` gives None), and this library refuses the
 /// same page by the same rule of `integer_text`; a page whose chain breaks is proven, and
 /// refused here too.
-// TODO(bibliography-scope): the documents that a `FaultEvidence` and its messages carry are
-// not decided: this checks the bytes as nodo writes them now, not a scope.
 #[test]
 fn the_fault_evidences_of_the_node_read_as_nodo_reads_them() {
     let v = vectors();

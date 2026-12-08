@@ -65,18 +65,54 @@ pub fn verify(signed: &Signed) -> bool {
 }
 
 fn verified(signed: &Signed) -> Option<Opened> {
+    check(signed).ok()
+}
+
+/// Why a `Signed` does not verify ([`check`]). nodo gives `False` for each one
+/// (`signed.py`: `verify`); this library tells them apart.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SignedFault {
+    /// There is no body or no signature, the body does not parse, or its signer is not a
+    /// key of 32 bytes.
+    #[error("the message is not a signed body that this library can read")]
+    Unreadable,
+    /// The scheme of the body is not the one of nodo (`signed.py`: `knows_scheme`).
+    #[error("the signature scheme of the body is not one that this library knows")]
+    UnknownScheme,
+    /// The signature does not verify over the body that the reader holds. The signature
+    /// covers the whole body, its bibliography included (REASON 2.9): a body whose
+    /// bibliography was left out, or changed, after it was signed is another body, and the
+    /// hash that was signed cannot be verified without the whole bibliography that the writer
+    /// put in it. A body that was signed with no bibliography (the writer left it out, as a
+    /// Peer leaves out its documents, nodo#702) verifies.
+    #[error(
+        "the signature does not verify over this body: if its bibliography was left out after \
+         signing, the whole bibliography is needed to verify it"
+    )]
+    NotVerifiable,
+}
+
+/// The signer and the body of `signed`, or why it does not verify (nodo `signed.py`:
+/// `verify`, the same checks in the same order). The bibliography is not read: a body
+/// verifies with the bibliography that it holds, complete or left out by the writer.
+pub fn check(signed: &Signed) -> Result<Opened, SignedFault> {
     if signed.body.is_empty() || signed.signature.is_empty() {
-        return None;
+        return Err(SignedFault::Unreadable);
     }
-    let body = Body::decode(signed.body.as_slice()).ok()?;
-    let scheme = body.scheme.as_ref()?;
-    if body.signer.len() != 32 || scheme.formal != SCHEME_FORMAL.as_bytes() {
-        return None;
+    let body = Body::decode(signed.body.as_slice()).map_err(|_| SignedFault::Unreadable)?;
+    if body.signer.is_empty() {
+        return Err(SignedFault::Unreadable);
+    }
+    if body.scheme.as_ref().map(|s| s.formal.as_slice()) != Some(SCHEME_FORMAL.as_bytes()) {
+        return Err(SignedFault::UnknownScheme);
+    }
+    if body.signer.len() != 32 {
+        return Err(SignedFault::Unreadable);
     }
     UnparsedPublicKey::new(&ED25519, &body.signer)
         .verify(&signed.body, &signed.signature)
-        .ok()?;
-    Some(Opened {
+        .map_err(|_| SignedFault::NotVerifiable)?;
+    Ok(Opened {
         signer: hex::encode(&body.signer),
         body,
     })
@@ -109,13 +145,29 @@ pub fn seal(seed: &[u8; 32], type_name: &str, content: Vec<u8>) -> Result<Signed
 }
 
 /// The `Signed.Body` of `content`, a `type_name`, by the key of `seed`, before it is signed
-/// (nodo `signed.py`: `body_for`): the context is the schema of `type_name` and the scheme is
-/// the file of ed25519 of nodo. For tests and tools.
-// TODO(bibliography-scope): `body_for` writes the descriptors of `contract/descriptors/` that
-// the formals of the context, of the scheme and of each `Descriptor` in the content name. The
-// context and the scheme name none (only `.proto` files and documents), so this body equals
-// the one of nodo while no `Descriptor` in the content names a descriptor of the contract.
+/// (nodo `signed.py`: `body_for`), with the bibliography left out: the context is the schema
+/// of `type_name` and the scheme is the file of ed25519 of nodo. For tests and tools.
+///
+/// The writer selects the bibliography (REASON 2.9) and may leave it out, as a Peer leaves out
+/// its documents (nodo#702): the body is valid and verifies. It is another body than the one
+/// of nodo when nodo writes entries (`body_for`: the descriptors of `contract/descriptors/`
+/// that the formals of the context, of the scheme and of each `Descriptor` in the content
+/// name), so its signature and its hash are other ones. To write the body of nodo, and so its
+/// hash, the writer must hold that whole bibliography: [`body_with_bibliography`].
 pub fn body_with_seed(seed: &[u8; 32], type_name: &str, content: Vec<u8>) -> Result<Body, String> {
+    body_with_bibliography(seed, type_name, content, Vec::new())
+}
+
+/// [`body_with_seed`] with `bibliography`, the entries that the writer selects, in its order
+/// (nodo `signed.py`: `body_for` with `signed_bibliography`). This library does not hold the
+/// descriptors of the contract (only their formals, [`crate::descriptors`]): the caller gives
+/// them. For tests and tools.
+pub fn body_with_bibliography(
+    seed: &[u8; 32],
+    type_name: &str,
+    content: Vec<u8>,
+    bibliography: Vec<celaut_proto::celaut::Descriptor>,
+) -> Result<Body, String> {
     let pair = Ed25519KeyPair::from_seed_unchecked(seed).map_err(|e| e.to_string())?;
     let context = crate::schema::schema(type_name)
         .ok_or_else(|| format!("this library has no schema of {type_name}"))?;
@@ -124,7 +176,7 @@ pub fn body_with_seed(seed: &[u8; 32], type_name: &str, content: Vec<u8>) -> Res
         signer: pair.public_key().as_ref().to_vec(),
         scheme: Some(crate::schema::signature_scheme()),
         content,
-        bibliography: Vec::new(),
+        bibliography,
     })
 }
 

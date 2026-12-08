@@ -5,7 +5,8 @@ Run from the nodo checkout, with its interpreter (protobuf below 7):
     cd /path/to/nodo && PYTHONDONTWRITEBYTECODE=1 venv/bin/python \
         /path/to/service-library/crates/service-library/tests/data/gen_node_vectors.py OUT_DIR
 
-It writes OUT_DIR/node_receipts.json, OUT_DIR/node_vectors.json and
+It writes OUT_DIR/node_receipts.json, OUT_DIR/node_vectors.json,
+OUT_DIR/node_bibliography.json (``bibliography_forms``) and
 OUT_DIR/node_domains.json (``network_domain.from_service_json`` and ``same_domain``) and
 OUT_DIR/node_slot_trees.json (the trees of slots and networks that the packer builds, and
 ``networks._slot_exposes``). Every message is signed
@@ -315,6 +316,64 @@ def inconsistent_evidence(unreadable: bool):
     return evidence_vector(ev)
 
 
+# -- Bibliography: complete, omitted, stripped (owner Q10) ---------------------------------
+
+def reform(complete: pb.Signed, form: str) -> pb.Signed:
+    """``complete`` (``signed.wrap_with``: the whole bibliography of ``signed.body_for``) in
+    one of three forms. ``omitted``: the writer leaves the bibliography out and signs that
+    body, as a Peer leaves out its documents (nodo#702). ``stripped``: the bibliography is
+    taken out of a signed body and the signature is kept, so the body that the reader holds
+    is not the body that was signed."""
+    if form == "complete":
+        return complete
+    body = pb.Signed.Body.FromString(complete.body)
+    body.ClearField("bibliography")
+    data = body.SerializeToString()
+    if form == "omitted":
+        return pb.Signed(body=data, signature=KEY.sign(data))
+    return pb.Signed(body=data, signature=complete.signature)
+
+
+def bibliography_forms():
+    """For a receipt, a statement and a fault evidence: the three forms, and what nodo says
+    of each (``signed.open_signed``, ``execution_receipt.problems`` and ``receipt_digest``,
+    ``statement_signature.verify``, ``fault_proofs.check`` and ``digest``)."""
+    # A start of this node: the reserved resources name descriptors of the contract
+    # (``quantities.resource``), so the whole bibliography is not empty.
+    content = pb.StartReceipt.FromString(
+        signed.content(pb.Signed.FromString(bytes.fromhex(receipts()["start"]["bytes"])),
+                       pb.StartReceipt).SerializeToString())
+    content.reserved.extend([quantities.resource("cpu", 1500),
+                             quantities.resource("memory", 1 << 30)])
+    start = wrap(content)
+    page = pb.Signed.FromString(bytes.fromhex(statements()[0]["bytes"]))
+    chain_ev = pb.FaultEvidence.FromString(
+        bytes.fromhex(inconsistent_evidence(False)["bytes"]))
+    out = {}
+    for form in ("complete", "omitted", "stripped"):
+        r = reform(start, form)
+        s = reform(page, form)
+        ev = pb.FaultEvidence()
+        ev.CopyFrom(chain_ev)
+        ev.ClearField("evidence")
+        ev.evidence.extend(reform(m, form) for m in chain_ev.evidence)
+        out[form] = {
+            "receipt": {"bytes": raw(r), "digest": er.receipt_digest(r),
+                        "entries": len(pb.Signed.Body.FromString(r.body).bibliography),
+                        "opens": signed.open_signed(r, pb.StartReceipt) is not None,
+                        "problems": er.problems(r, peer_id=PEER_ID)},
+            "statement": {"bytes": raw(s),
+                          "entries": len(pb.Signed.Body.FromString(s.body).bibliography),
+                          "opens": ss.open_statement(s, PEER_ID) is not None,
+                          "verifies": ss.verify(s, PEER_ID)},
+            "evidence": {"bytes": raw(ev), "digest": fault_proofs.digest(ev),
+                         "entries": [len(pb.Signed.Body.FromString(m.body).bibliography)
+                                     for m in ev.evidence],
+                         "proven": fault_proofs.check(ev) is not None},
+        }
+    return out
+
+
 # -- Hashes and references -----------------------------------------------------------------
 
 def refs():
@@ -491,6 +550,9 @@ def main():
         f.write("\n")
     with open(os.path.join(OUT, "node_receipts.json"), "w") as f:
         json.dump(receipts(), f, indent=1, sort_keys=True)
+        f.write("\n")
+    with open(os.path.join(OUT, "node_bibliography.json"), "w") as f:
+        json.dump(bibliography_forms(), f, indent=1, sort_keys=True)
         f.write("\n")
     with open(os.path.join(OUT, "node_domains.json"), "w") as f:
         json.dump(domains(), f, indent=1, sort_keys=True)
