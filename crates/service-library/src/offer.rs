@@ -13,7 +13,9 @@
 //! The offer travels in a `Signed` (`src/identity/signed.py`): the node signs the exact
 //! bytes of its body, and a reader verifies those bytes as they came.
 
-use celaut_proto::celaut::{Configuration, EstimatedCost, Signed};
+use std::collections::BTreeMap;
+
+use celaut_proto::celaut::{Configuration, Descriptor, EstimatedCost, Policy, Signed};
 use prost::Message;
 
 use crate::schema::Schema;
@@ -25,6 +27,118 @@ pub const SCARCITY_SCALE: u64 = 1_000_000;
 /// The resources that the load of a valid offer names (`execution_cost.RESOURCES`): the
 /// node ignores an offer that has no load for each of them.
 pub const RESOURCES: [&str; 3] = ["cpu", "mem", "disk"];
+
+/// `terms/promises/launch-load.descriptor` (`terms.LAUNCH_LOAD`).
+const LAUNCH_LOAD: &[u8] =
+    include_bytes!("../contract/descriptors/terms/promises/launch-load.descriptor");
+
+/// The files of the resources of the load, by their name in the code
+/// (`terms._LOAD_RESOURCES`), in the order of [`RESOURCES`].
+const LOAD_RESOURCES: [(&str, &[u8]); 3] = [
+    (
+        "cpu",
+        include_bytes!("../contract/descriptors/quantities/resources/cpu.descriptor"),
+    ),
+    (
+        "mem",
+        include_bytes!("../contract/descriptors/quantities/resources/memory.descriptor"),
+    ),
+    (
+        "disk",
+        include_bytes!("../contract/descriptors/quantities/resources/disk.descriptor"),
+    ),
+];
+
+/// The descriptor of a vendored file of the contract (`descriptor_file.load_message`).
+fn descriptor(file: &[u8]) -> Descriptor {
+    crate::schema::parse(file).expect("a vendored file of the contract is a descriptor file")
+}
+
+/// The id of each resource of the load, by its name in the code (`terms._resource_ids`).
+fn resource_ids() -> [(&'static str, String); 3] {
+    LOAD_RESOURCES.map(|(name, file)| (name, crate::schema::formal_id(&descriptor(file).formal)))
+}
+
+/// `key=value` lines back into pairs (`node_identity.parse_component_formal`): `None` where
+/// nodo raises (not UTF-8, a line with no `=`, an empty key, a key given twice). The text is
+/// stripped of white space first; an empty text has no pairs.
+fn parse_component_formal(formal: &[u8]) -> Option<BTreeMap<String, String>> {
+    let text = crate::schema::py_strip(std::str::from_utf8(formal).ok()?);
+    let mut pairs = BTreeMap::new();
+    if text.is_empty() {
+        return Some(pairs);
+    }
+    for line in text.split('\n') {
+        let (key, value) = line.split_once('=')?;
+        if key.is_empty() || pairs.insert(key.to_string(), value.to_string()).is_some() {
+            return None;
+        }
+    }
+    Some(pairs)
+}
+
+/// The promise `launch-load` of `load`: the load of each resource, in millionths, by the id
+/// of the resource (`terms.launch_load`). A name that is not one of [`RESOURCES`] is left
+/// out.
+pub fn launch_load(load: &[(&str, u64)]) -> Policy {
+    let ids = resource_ids();
+    let pairs: BTreeMap<&str, String> = load
+        .iter()
+        .filter_map(|(name, value)| {
+            let id = ids.iter().find(|(n, _)| n == name)?;
+            Some((id.1.as_str(), value.to_string()))
+        })
+        .collect();
+    let lines: Vec<String> = pairs.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    Policy {
+        descriptor: Some(descriptor(LAUNCH_LOAD)),
+        value: lines.join("\n").into_bytes(),
+    }
+}
+
+/// The load of the promise `launch-load` of `offer`, in parts per million, by the name of
+/// each resource (`signed_offer.scarcity_of`, `terms.read_launch_load`): the last promise
+/// with the formal of `launch-load`; empty with no promise or with a value that is not
+/// valid. A value is read only if it is digits of 1_000_000 or less.
+// nodo reads a value with `str.isdigit` and `int`; this reads ASCII digits only
+// (questions_phase3.md).
+pub fn launch_scarcity(offer: &EstimatedCost) -> BTreeMap<&'static str, u64> {
+    let formal = descriptor(LAUNCH_LOAD).formal;
+    let mut out = BTreeMap::new();
+    let Some(policy) = offer
+        .promises
+        .iter()
+        .rfind(|p| p.descriptor.as_ref().is_some_and(|d| d.formal == formal))
+    else {
+        return out;
+    };
+    let pairs = parse_component_formal(&policy.value).unwrap_or_default();
+    let ids = resource_ids();
+    for (id, value) in &pairs {
+        let Some((name, _)) = ids.iter().find(|(_, i)| i == id) else {
+            continue;
+        };
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        // Digits too long for a u64 are more than 1_000_000.
+        if let Ok(n) = value.parse::<u64>() {
+            if n <= SCARCITY_SCALE {
+                out.insert(*name, n);
+            }
+        }
+    }
+    out
+}
+
+/// A copy of `offer` with no promise `launch-load` (`signed_offer.without_load`).
+fn without_load(offer: &EstimatedCost) -> EstimatedCost {
+    let formal = descriptor(LAUNCH_LOAD).formal;
+    let mut copy = offer.clone();
+    copy.promises
+        .retain(|p| p.descriptor.as_ref().map(|d| &d.formal) != Some(&formal));
+    copy
+}
 
 /// The `EstimatedCost` of `offer` when `peer_id` signed it, else `None`
 /// (`signed_offer.verify`).
@@ -72,10 +186,7 @@ pub enum OfferFault {
 /// (`offer_honor.honored`): `peer_id` signed it, it has a time, and the time is not past.
 /// The last check of the node, that the figures are those of the service, needs the
 /// pricing of the node and is not done here. It gives the `EstimatedCost` of the offer.
-// TODO(phase3): `honored` also refuses an offer with no load for each of `RESOURCES`
-// (the promise `launch-load`, `terms.read_launch_load`); that read needs the formals of
-// `terms/promises/launch-load.descriptor` and of the resources (questions_phase2.md, Q3).
-// Until then `OfferFault::NoLoad` is never given.
+/// Last, the offer needs a load for each of [`RESOURCES`] ([`launch_scarcity`]).
 pub fn check(offer: &Signed, peer_id: &str, now: i64) -> Result<EstimatedCost, OfferFault> {
     let cost = verify(offer, peer_id).ok_or(OfferFault::NotSigned)?;
     if cost.valid_until == 0 {
@@ -86,6 +197,10 @@ pub fn check(offer: &Signed, peer_id: &str, now: i64) -> Result<EstimatedCost, O
             valid_until: cost.valid_until,
             now,
         });
+    }
+    let load = launch_scarcity(&cost);
+    if let Some(name) = RESOURCES.iter().find(|r| !load.contains_key(*r)) {
+        return Err(OfferFault::NoLoad(name));
     }
     Ok(cost)
 }
@@ -99,16 +214,20 @@ pub fn with_offer(mut configuration: Configuration, offer: Signed) -> Configurat
 
 /// `offer`, valid until `valid_until`, in a `Signed` by the Ed25519 key of `seed`, as a node
 /// does (`signed_offer.seal`), and the peer id. A service never signs an offer: this is for
-/// tests and tools.
-// TODO(phase3): `seal` keeps `valid_until` only when the offer has a load, and else drops
-// the promise `launch-load` and writes 0 (questions_phase2.md, Q3). This writes it as given.
+/// tests and tools. With `valid_until` 0 or with no load in the offer, the node keeps no
+/// price: the signed offer has `valid_until` 0 and no promise `launch-load`.
 pub fn seal_with_seed(
     offer: &EstimatedCost,
     valid_until: u64,
     seed: &[u8; 32],
 ) -> Result<(String, Signed), String> {
     let mut content = offer.clone();
-    content.valid_until = valid_until;
+    if valid_until > 0 && !launch_scarcity(&content).is_empty() {
+        content.valid_until = valid_until;
+    } else {
+        content = without_load(&content);
+        content.valid_until = 0;
+    }
     let peer_id = signing::sign(seed, "")?.0;
     Ok((
         peer_id,
@@ -146,5 +265,94 @@ impl CheckedOffer {
         } else {
             base
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offer_with(texts: &[String]) -> EstimatedCost {
+        let policy = |text: &String| Policy {
+            descriptor: Some(descriptor(LAUNCH_LOAD)),
+            value: text.clone().into_bytes(),
+        };
+        EstimatedCost {
+            promises: texts.iter().map(policy).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// `terms.launch_load({"cpu": 250000, "mem": 500000, "disk": 0, "gpu": 3})` of nodo
+    /// c2a61f6f: the SHA-256 of the bytes of the `Policy`, and the length of its value.
+    #[test]
+    fn the_promise_launch_load_is_the_one_of_nodo() {
+        let policy = launch_load(&[("cpu", 250_000), ("mem", 500_000), ("disk", 0), ("gpu", 3)]);
+        assert_eq!(policy.value.len(), 405);
+        assert_eq!(
+            hex::encode(ring::digest::digest(
+                &ring::digest::SHA256,
+                &policy.encode_to_vec()
+            )),
+            "35c9600a950e2e07898c3b1dcec5ebc7c507356c30d993c49f6cb58cb4bdbeb8"
+        );
+        let load = launch_scarcity(&EstimatedCost {
+            promises: vec![policy],
+            ..Default::default()
+        });
+        assert_eq!(
+            load.into_iter().collect::<Vec<_>>(),
+            [("cpu", 250_000), ("disk", 0), ("mem", 500_000)]
+        );
+    }
+
+    /// The loads that `terms.read_launch_load` of nodo c2a61f6f reads from these values.
+    #[test]
+    fn the_load_is_read_as_nodo_reads_it() {
+        let [(_, cpu), (_, mem), (_, disk)] = resource_ids();
+        let read = |texts: &[String]| {
+            launch_scarcity(&offer_with(texts))
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        let one = |text: String| read(&[text]);
+        assert_eq!(
+            one(format!("{cpu}=0000500\n{mem}=1000000\n{disk}=1000001")),
+            [("cpu", 500), ("mem", 1_000_000)]
+        );
+        assert_eq!(one(format!("{cpu}=\n{mem}=+5\n{disk}= 7")), []);
+        assert_eq!(one(format!("{cpu}=5\nbroken")), []);
+        assert_eq!(one(format!("{cpu}=5\n{cpu}=6")), []);
+        assert_eq!(one(format!("\n  {cpu}=5\n\t")), [("cpu", 5)]);
+        assert_eq!(one(format!("x=5\n{disk}=9")), [("disk", 9)]);
+        assert_eq!(
+            read(&[format!("{cpu}=1"), format!("{cpu}=2")]),
+            [("cpu", 2)]
+        );
+        assert_eq!(read(&[]), []);
+    }
+
+    #[test]
+    fn an_offer_with_no_load_keeps_no_price() {
+        let seed = [7u8; 32];
+        let full = EstimatedCost {
+            promises: vec![launch_load(&[("cpu", 1), ("mem", 2), ("disk", 3)])],
+            ..Default::default()
+        };
+        let (peer_id, signed) = seal_with_seed(&full, 100, &seed).unwrap();
+        let cost = check(&signed, &peer_id, 50).unwrap();
+        assert_eq!(cost.valid_until, 100);
+        // No load: valid_until is 0 and the promise is dropped (`signed_offer.seal`).
+        let (_, signed) = seal_with_seed(&EstimatedCost::default(), 100, &seed).unwrap();
+        assert_eq!(check(&signed, &peer_id, 50), Err(OfferFault::NoPromise));
+        // A load with no entry for each resource: the node ignores the offer.
+        let part = EstimatedCost {
+            promises: vec![launch_load(&[("cpu", 1), ("disk", 3)])],
+            ..Default::default()
+        };
+        let (_, signed) = seal_with_seed(&part, 100, &seed).unwrap();
+        assert_eq!(check(&signed, &peer_id, 50), Err(OfferFault::NoLoad("mem")));
+        let (_, signed) = seal_with_seed(&part, 0, &seed).unwrap();
+        assert!(content(&signed).unwrap().promises.is_empty());
     }
 }

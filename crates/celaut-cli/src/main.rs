@@ -580,9 +580,10 @@ fn members(instances: &[celaut_proto::celaut::Instance]) -> Vec<Value> {
 /// What a caller can say of the offer that the node gave, as JSON.
 fn offer_json(checked: &CheckedOffer) -> Value {
     let cost = &checked.cost;
-    // TODO(phase3): the load of the offer is the promise `launch-load`, which this library
-    // does not read yet (questions_phase2.md, Q3): `launch_scarcity_ppm` is empty.
-    let load = serde_json::Map::<String, Value>::new();
+    let load: serde_json::Map<String, Value> = offer::launch_scarcity(cost)
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), json!(v)))
+        .collect();
     let mut answer = json!({
         "promise": cost.valid_until > 0,
         "valid_until": cost.valid_until,

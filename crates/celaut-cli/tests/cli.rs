@@ -51,6 +51,8 @@ enum Offers {
     Expired,
     /// It names a time with no signature of its own: the time was moved after the signature.
     Forged,
+    /// It signs the offer, with a load for the cpu only (`offer_honor.honored` ignores it).
+    PartLoad,
 }
 
 struct Counts {
@@ -81,15 +83,20 @@ fn unix_now() -> i64 {
         .as_secs() as i64
 }
 
-/// The offer of the node, as `generate_estimated_cost` and `signed_offer.seal` make it.
-// TODO(phase3): the load of the offer is the promise `launch-load`, which this library does
-// not write or read yet (questions_phase2.md, Q3).
+/// The offer of the node, as `generate_estimated_cost` and `signed_offer.seal` make it,
+/// with the promise `launch-load` (`terms.launch_load`).
 fn node_offer(mode: Offers) -> Signed {
+    let load: &[(&str, u64)] = if mode == Offers::PartLoad {
+        &[("cpu", 250_000)]
+    } else {
+        &[("cpu", 250_000), ("mem", 500_000), ("disk", 0)]
+    };
     let offer = EstimatedCost {
         cost: mu(10),
         init_maintenance_cost: mu(7),
         max_maintenance_cost: mu(9),
         maintenance_seconds_loop: 60,
+        promises: vec![service_library::offer::launch_load(load)],
         ..Default::default()
     };
     let until = match mode {
@@ -548,8 +555,9 @@ async fn cost_gives_the_signed_offer_and_checks_it() {
     assert_eq!(offer["signed"], true);
     assert_eq!(offer["usable"], true);
     assert_eq!(offer["fault"], Value::Null);
-    // TODO(phase3): `launch_scarcity_ppm` is empty until the promise `launch-load` is read
-    // (questions_phase2.md, Q3).
+    assert_eq!(offer["launch_scarcity_ppm"]["cpu"], 250_000);
+    assert_eq!(offer["launch_scarcity_ppm"]["mem"], 500_000);
+    assert_eq!(offer["launch_scarcity_ppm"]["disk"], 0);
     // The hex is the Signed offer, with the signature that verifies for the node.
     let bytes = hex::decode(offer["hex"].as_str().unwrap()).unwrap();
     let kept = Signed::decode(bytes.as_slice()).unwrap();
@@ -564,6 +572,7 @@ async fn cost_says_that_an_offer_is_not_usable_and_why() {
         (Offers::NoPromise, "no promise"),
         (Offers::Expired, "past its valid_until"),
         (Offers::Forged, "not signed"),
+        (Offers::PartLoad, "no load for mem"),
     ] {
         let (_, dir) = node_with(mode).await;
         let (code, cost) = celaut(&dir, &[&["cost"][..], &DEP].concat()).await;

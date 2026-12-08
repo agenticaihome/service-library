@@ -82,13 +82,13 @@ fn blake2b_256_hex(data: &[u8]) -> String {
 
 /// `descriptor_file.formal_id`: `<type>:<digest>`, the type being the digest of the empty
 /// input (`hash_type`).
-fn formal_id(formal: &[u8]) -> String {
+pub(crate) fn formal_id(formal: &[u8]) -> String {
     format!("{}:{}", blake2b_256_hex(b""), blake2b_256_hex(formal))
 }
 
 /// The tags, the prose and the formal of the bytes of a descriptor file
 /// (`descriptor_file.parse`). `None` where `parse` raises.
-fn parse(data: &[u8]) -> Option<Descriptor> {
+pub(crate) fn parse(data: &[u8]) -> Option<Descriptor> {
     if !data.ends_with(b"\n") || !data.starts_with(b"tags:") {
         return None;
     }
@@ -117,7 +117,7 @@ fn py_space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
-fn py_strip(s: &str) -> &str {
+pub(crate) fn py_strip(s: &str) -> &str {
     s.trim_matches(py_space)
 }
 
