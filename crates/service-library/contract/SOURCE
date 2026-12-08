@@ -6,4 +6,10 @@ celaut-project/nodo c2a61f6fa1868f451375adac8b624f9b64da4449 (dev) contract/desc
 celaut-project/nodo c2a61f6fa1868f451375adac8b624f9b64da4449 (dev) contract/descriptors/quantities/resources/memory.descriptor sha256 c8198bc2be0b68508791d7ec1dc338b801c0b0a52fb871c188e6b170c2a7aca6
 celaut-project/nodo c2a61f6fa1868f451375adac8b624f9b64da4449 (dev) contract/descriptors/quantities/resources/disk.descriptor sha256 4ec3c1542d4937593a0935828085e6360fd7bdd0e861529219bf008ce1343729
 celaut-project/nodo c2a61f6fa1868f451375adac8b624f9b64da4449 (dev) contract/descriptors/policies/tunnel_request/receipts.descriptor sha256 54535ab2cd7188e612c6d0f2e41014c1694e263d82cc2b58021d709bee924aab
+celaut-project/nodo c2a61f6fa1868f451375adac8b624f9b64da4449 (dev) contract/descriptors/networks/all-addresses.descriptor sha256 89b7523ee95a28719d96acbd05c4c07c8b9db9e699026e9862ab7e1e81b73c27
+celaut-project/nodo c2a61f6fa1868f451375adac8b624f9b64da4449 (dev) contract/descriptors/networks/host-name.descriptor sha256 56f4e86608a313d0caca5cdb8557775818a744aba7a811e9aa40638dbab750ea
+celaut-project/nodo c2a61f6fa1868f451375adac8b624f9b64da4449 (dev) contract/descriptors/networks/celaut-instances.descriptor sha256 3821942beee70fdc2343f2bcb6ad2d91b766226562da06fcbe7774bd77da3b4a
+celaut-project/nodo c2a61f6fa1868f451375adac8b624f9b64da4449 (dev) contract/descriptors/networks/proof-of-work.descriptor sha256 b553697dcbf9f3359de310890b04ccd2d83f3e0f4ee7aef9703c7f2a2323ad22
+celaut-project/nodo c2a61f6fa1868f451375adac8b624f9b64da4449 (dev) contract/descriptors/concepts/ergo-proof-of-work.descriptor sha256 d8a1d9851b2c92b836ae4c837076a9a31e0ed2e51f5d2f50985005ddb3423399
+celaut-project/nodo c2a61f6fa1868f451375adac8b624f9b64da4449 (dev) contract/descriptors/concepts/bitcoin-proof-of-work.descriptor sha256 d9c5d389cdf4495f69ceb613f6bfbac4ae75178741f63151149dbfd00778e03c
 The schema of a signed content (src/schema.rs, nodo src/identity/schemas.py) also reads contract/celaut.proto and contract/buffer.proto: they are the files of crates/celaut-proto/protos (see SOURCE there).
