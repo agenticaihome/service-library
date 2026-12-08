@@ -6,7 +6,9 @@ Run from the nodo checkout, with its interpreter (protobuf below 7):
         /path/to/service-library/crates/service-library/tests/data/gen_node_vectors.py OUT_DIR
 
 It writes OUT_DIR/node_receipts.json, OUT_DIR/node_vectors.json and
-OUT_DIR/node_domains.json (``network_domain.from_service_json`` and ``same_domain``). Every message is signed
+OUT_DIR/node_domains.json (``network_domain.from_service_json`` and ``same_domain``) and
+OUT_DIR/node_slot_trees.json (the trees of slots and networks that the packer builds, and
+``networks._slot_exposes``). Every message is signed
 with ``signed.wrap_with`` of nodo (``src/identity/signed.py``), and every digest and hash is
 computed by the functions of nodo (``execution_receipt``, ``statement_signature``,
 ``signed_offer``, ``offchain_proof``, ``fault_proofs``, ``ledger``, ``terms``). The key is a
@@ -429,6 +431,50 @@ def domains():
     return {"cases": cases, "errors": errors, "same_domain": same}
 
 
+# The api of a service.json: one slot per case, as its author writes it.
+SLOT_CASES = [
+    ("postgresql", {"port": 5432, "protocol": ["postgresql"]}),
+    ("http-chat", {"port": 8080, "protocol_stack": [["http"], ["chat"]]}),
+    ("udp", {"port": 5432, "transport": "udp", "protocol": ["postgresql"]}),
+]
+# The protocols of a request, bottom to top: none, one, or several.
+REQUEST_CASES = [["postgresql"], ["http"], ["http", "chat"], ["chat"], ["http", "chat", "x"]]
+TREE_TAG = "postgres:x"
+
+
+def packer(json_object):
+    """The packer of nodo on a service.json, without building its filesystem: only
+    ``parseApi`` and ``_parsed_networks`` run, the functions that build the trees."""
+    from protos import pack_pb2
+    from src.packers.zip_with_dockerfile import ZipContainerPacker
+    p = object.__new__(ZipContainerPacker)
+    p.json = json_object
+    p.service = pack_pb2.Service()
+    return p
+
+
+def slot_trees():
+    from src.manager.networks import _slot_exposes
+    slots = []
+    for name, item in SLOT_CASES:
+        p = packer({"api": [item]})
+        p.parseApi()
+        slot = pb.Service.Api.Slot()
+        slot.ParseFromString(p.service.api.slot[0].SerializeToString())
+        slots.append((name, slot))
+    networks = []
+    for protocols in REQUEST_CASES:
+        declared = packer({"network": [{
+            "tags": [TREE_TAG], "protocol_stack": [[t] for t in protocols]}]})
+        network = declared._parsed_networks()[0]
+        networks.append({
+            "tag": TREE_TAG, "protocols": protocols, "bytes": raw(network),
+            "exposed_by": [name for name, slot in slots if _slot_exposes(slot, network)],
+        })
+    return {"slots": [{"name": name, "bytes": raw(slot)} for name, slot in slots],
+            "networks": networks}
+
+
 def main():
     vectors = {
         "seed": SEED.hex(), "peer_id": PEER_ID, "statements": statements(),
@@ -448,6 +494,9 @@ def main():
         f.write("\n")
     with open(os.path.join(OUT, "node_domains.json"), "w") as f:
         json.dump(domains(), f, indent=1, sort_keys=True)
+        f.write("\n")
+    with open(os.path.join(OUT, "node_slot_trees.json"), "w") as f:
+        json.dump(slot_trees(), f, indent=1, sort_keys=True)
         f.write("\n")
 
 
