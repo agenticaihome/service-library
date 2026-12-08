@@ -49,19 +49,135 @@ pub fn formal(pairs: &[(&str, &str)]) -> Result<Vec<u8>, Error> {
         .into_bytes())
 }
 
-/// A `Service.Network` for [`crate::gateway::Gateway::resolve_network`]: the domain, a
-/// `Policy` with the value of `pairs` ([`formal`]), and `protocols`, the tags of the
-/// protocols that the peers must speak, one layer each, each above the one before it.
-// TODO(phase3): nodo names the kind of the domain by the formal of a file of
-// `contract/descriptors/networks/` (`network_domain.from_service_json`: `*`, host name,
-// `pow:<chain>`, else `celaut-instances` with the key `name`). This domain has the `tags`
-// and the `prose` and no formal, so a node does not know its kind (questions_phase2.md, Q4).
-pub fn request(
-    tags: &[&str],
-    prose: &str,
-    pairs: &[(&str, &str)],
-    protocols: &[&str],
-) -> Result<Network, Error> {
+/// The kinds of a domain: the files of `contract/descriptors/networks/` of nodo c2a61f6f
+/// (`network_domain.KINDS`). A node knows a kind only by the bytes of its formal: the tags
+/// and the prose never decide.
+const ALL_ADDRESSES: &[u8] =
+    include_bytes!("../contract/descriptors/networks/all-addresses.descriptor");
+const HOST_NAME: &[u8] = include_bytes!("../contract/descriptors/networks/host-name.descriptor");
+const CELAUT_INSTANCES: &[u8] =
+    include_bytes!("../contract/descriptors/networks/celaut-instances.descriptor");
+const PROOF_OF_WORK: &[u8] =
+    include_bytes!("../contract/descriptors/networks/proof-of-work.descriptor");
+
+/// The chains of a `pow:<chain>` tag, the concept that gives the rules of each one
+/// (`network_domain._POW_RULES`) and the first block of its main chain
+/// (`network_domain._FIRST_BLOCKS`).
+const POW_CHAINS: [(&str, &[u8], &str); 2] = [
+    (
+        "ergo",
+        include_bytes!("../contract/descriptors/concepts/ergo-proof-of-work.descriptor"),
+        "b0244dfc267baca974a4caee06120321562784303a8a688976ae56170e4d175b",
+    ),
+    (
+        "bitcoin",
+        include_bytes!("../contract/descriptors/concepts/bitcoin-proof-of-work.descriptor"),
+        "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
+    ),
+];
+
+/// The descriptor of a vendored file with no prose (`network_domain.kind_descriptor`).
+fn kind(file: &[u8]) -> Descriptor {
+    let message =
+        crate::schema::parse(file).expect("a vendored file of the contract is a descriptor file");
+    Descriptor {
+        prose: String::new(),
+        ..message
+    }
+}
+
+/// Python `str.islower()` for the tags that this library can tell apart: at least one
+/// lower case character and no upper case one.
+fn is_lower(tag: &str) -> bool {
+    tag.chars().any(char::is_lowercase) && !tag.chars().any(char::is_uppercase)
+}
+
+/// Sets `key` to `value`; an existing key keeps its value unless `replace`.
+fn set(pairs: &mut Vec<(String, String)>, key: &str, value: &str, replace: bool) {
+    match pairs.iter_mut().find(|(k, _)| k == key) {
+        Some(pair) if replace => pair.1 = value.to_string(),
+        Some(_) => {}
+        None => pairs.push((key.to_string(), value.to_string())),
+    }
+}
+
+/// The domain of one tag of `service.json` and its `key=value` pairs, built as nodo does
+/// (`src/utils/network_domain.py`: `from_service_json`), so that its formal and its value
+/// have the bytes of the domain that the service declared:
+///
+/// * `*`: all the addresses, with no pairs (`all-addresses`).
+/// * `pow:<chain>` (`ergo`, `bitcoin`): a proof-of-work network. `pow.chain`, if given, must
+///   be the chain of the tag and is removed; `pow.rules` is the id of the concept of the
+///   chain; `pow.first_block`, if not given, is the first block of the main chain, the one
+///   of a node whose configuration has no `ledgers.<chain>.GENESIS_BLOCK_ID`
+///   (`network_domain.first_block_of`). The node that packed the service writes the block
+///   of its configuration: if it was another one, give it as `pow.first_block`.
+/// * a lowercase tag with a `.`: a host name, with the key `host` (`port` is optional).
+/// * any other tag: a domain of celaut instances, with the key `name` (the tag) if the pairs
+///   do not give one.
+///
+/// The descriptor has the tags and the formal of the file of the kind and no prose
+/// (`kind_descriptor`); the value is [`formal`] of the pairs. An empty tag, an unknown chain
+/// or pairs for `*` are refused, as nodo refuses them.
+pub fn domain(tag: &str, pairs: &[(&str, &str)]) -> Result<Policy, Error> {
+    if tag.trim().is_empty() {
+        return Err(Error::Protocol(
+            "the tag of a network is empty: a tag names a destination".into(),
+        ));
+    }
+    let mut pairs: Vec<(String, String)> = pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let file = if tag == "*" {
+        if !pairs.is_empty() {
+            return Err(Error::Protocol(
+                "the domain all-addresses (tag *) has an empty value".into(),
+            ));
+        }
+        ALL_ADDRESSES
+    } else if let Some(chain) = tag.strip_prefix("pow:") {
+        let (_, rules, first_block) = POW_CHAINS
+            .iter()
+            .find(|(name, _, _)| *name == chain)
+            .ok_or_else(|| {
+                Error::Protocol(format!("the node knows no rules for the chain {chain:?}"))
+            })?;
+        if let Some(i) = pairs.iter().position(|(k, _)| k == "pow.chain") {
+            let (_, given) = pairs.remove(i);
+            if given != chain {
+                return Err(Error::Protocol(format!(
+                    "pow.chain {given:?} is not the chain of the tag {tag:?}"
+                )));
+            }
+        }
+        let rules_id = crate::schema::formal_id(&kind(rules).formal);
+        set(&mut pairs, "pow.rules", &rules_id, true);
+        set(&mut pairs, "pow.first_block", first_block, false);
+        PROOF_OF_WORK
+    } else if is_lower(tag) && tag.contains('.') {
+        set(&mut pairs, "host", tag, true);
+        HOST_NAME
+    } else {
+        set(&mut pairs, "name", tag, false);
+        CELAUT_INSTANCES
+    };
+    let pairs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    Ok(Policy {
+        descriptor: Some(kind(file)),
+        value: formal(&pairs)?,
+    })
+}
+
+/// A `Service.Network` for [`crate::gateway::Gateway::resolve_network`]: the [`domain`] of
+/// `tag` and `pairs`, and `protocols`, the tags of the protocols that the peers must speak,
+/// one layer each, each above the one before it. The node grants it only if the formal of
+/// its domain is the one of a network that the service declared and every key that the
+/// declaration fixed is kept; variables are filled and keys may be added.
+pub fn request(tag: &str, pairs: &[(&str, &str)], protocols: &[&str]) -> Result<Network, Error> {
     let protocol = protocols.iter().rev().fold(Vec::new(), |above, p| {
         vec![Layer {
             protocol: Some(Descriptor {
@@ -72,14 +188,7 @@ pub fn request(
         }]
     });
     Ok(Network {
-        domain: Some(Policy {
-            descriptor: Some(Descriptor {
-                tags: tags.iter().map(|t| t.to_string()).collect(),
-                prose: prose.to_string(),
-                formal: Vec::new(),
-            }),
-            value: formal(pairs)?,
-        }),
+        domain: Some(domain(tag, pairs)?),
         protocol,
         policies: Vec::new(),
     })
@@ -246,16 +355,28 @@ mod tests {
     }
 
     #[test]
-    fn the_request_has_the_tags_the_body_and_the_protocols() {
-        let n = request(&["postgres:x"], "p", &[("a", "1")], &["postgresql"]).unwrap();
+    fn the_request_has_the_kind_the_body_and_the_protocols() {
+        let n = request("postgres:x", &[("a", "1")], &["postgresql"]).unwrap();
         let domain = n.domain.unwrap();
-        let kind = domain.descriptor.unwrap();
-        assert_eq!(kind.tags, ["postgres:x"]);
-        assert_eq!(kind.prose, "p");
-        assert_eq!(domain.value, b"a=1");
+        let descriptor = domain.descriptor.unwrap();
+        assert_eq!(descriptor, kind(CELAUT_INSTANCES));
+        assert!(!descriptor.formal.is_empty() && descriptor.prose.is_empty());
+        assert_eq!(domain.value, b"a=1\nname=postgres:x");
         assert_eq!(
             n.protocol[0].protocol.as_ref().unwrap().tags,
             ["postgresql"]
         );
+    }
+
+    #[test]
+    fn the_tag_picks_the_kind() {
+        let formal = |tag: &str| domain(tag, &[]).unwrap().descriptor.unwrap().formal;
+        assert_eq!(formal("*"), kind(ALL_ADDRESSES).formal);
+        assert_eq!(formal("db.example.com"), kind(HOST_NAME).formal);
+        assert_eq!(formal("Db.Example.com"), kind(CELAUT_INSTANCES).formal);
+        assert_eq!(formal("pow:ergo"), kind(PROOF_OF_WORK).formal);
+        assert!(domain("", &[]).is_err());
+        assert!(domain("pow:doge", &[]).is_err());
+        assert!(domain("*", &[("port", "1")]).is_err());
     }
 }

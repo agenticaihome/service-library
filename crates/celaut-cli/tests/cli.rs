@@ -794,7 +794,8 @@ async fn resolve_gives_every_slot_of_a_member_with_its_internal_port() {
     )
     .await;
     assert_eq!(code, 0, "{out}");
-    assert_eq!(out["tags"][0], "postgres:personal-nutrition");
+    // The tags of the kind of the domain, not the tag of service.json.
+    assert_eq!(out["tags"][0], "celaut-instances");
     let slots = &out["peers"][0]["slots"];
     assert_eq!(slots[0]["internal_port"], 5432);
     assert_eq!(slots[0]["uris"][0], "10.0.0.9:5432");
@@ -834,6 +835,10 @@ async fn resolve_refuses_an_unfilled_variable_before_the_node_and_a_changed_key_
     assert_eq!(error["unreachable"], false);
 
     let (code, error) = celaut(&dir, &["resolve", "--formal", "a=b"]).await;
+    assert_eq!(code, 2, "{error}");
+    let (code, error) = celaut(&dir, &["resolve", "--tag", "a", "--tag", "b"]).await;
+    assert_eq!(code, 2, "{error}");
+    let (code, error) = celaut(&dir, &["resolve", "--tag", "t", "--prose", "p"]).await;
     assert_eq!(code, 2, "{error}");
     std::fs::remove_dir_all(dir).unwrap();
 }

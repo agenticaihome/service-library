@@ -99,8 +99,10 @@ Commands:
                                instance of the pool within the time of the notice (it ends
                                after the first): {..., stopped, leaked}
   resize    --mem BYTES        ask the node for a memory limit for this service
-  resolve   --tag T... [--formal K=V]... [--protocol P]... [--prose TEXT]
-                               the members of a network: {tags, peers}. The node also
+  resolve   --tag T [--formal K=V]... [--protocol P]...
+                               the members of a network: {tags, peers}. T is one tag of
+                               service.json (*, pow:<chain>, a host name or a name); tags
+                               are the tags of the kind of the domain. The node also
                                opens their addresses in your firewall (a grant)
   chat      --client-id ID [--conversation N] [--topic T] <text>
                                a message to the operator of the node, in the conversation N
@@ -1231,8 +1233,13 @@ async fn run(args: Args) -> Res<Value> {
         }
         "resolve" => {
             let tags: Vec<&str> = args.values("tag").collect();
-            if tags.is_empty() {
-                return Err(usage("resolve needs --tag"));
+            let [tag] = tags[..] else {
+                return Err(usage("resolve needs one --tag: one tag is one domain"));
+            };
+            if args.value("prose").is_some() {
+                return Err(usage(
+                    "resolve takes no --prose: the formal of the kind of the domain decides",
+                ));
             }
             let mut pairs = Vec::new();
             for pair in args.values("formal") {
@@ -1242,12 +1249,7 @@ async fn run(args: Args) -> Res<Value> {
                 );
             }
             let protocols: Vec<&str> = args.values("protocol").collect();
-            let request = network::request(
-                &tags,
-                args.value("prose").unwrap_or_default(),
-                &pairs,
-                &protocols,
-            )?;
+            let request = network::request(tag, &pairs, &protocols)?;
             let resolved = ctx.gateway()?.resolve_network(request).await?;
             Ok(json!({
                 "tags": domain_tags(resolved.network.as_ref()),

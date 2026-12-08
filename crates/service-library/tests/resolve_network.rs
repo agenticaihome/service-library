@@ -1,7 +1,8 @@
 //! `ResolveNetwork` against an in-process node that checks the request as nodo does: the
 //! service declared `db.cluster=${CLUSTER}`, `db.engine=postgresql` and
 //! `db.schema=personal-nutrition`. A request must keep the fixed keys, fill the variable, and
-//! may add keys.
+//! may add keys. Its domain is of the kind `celaut-instances`: a request of another kind (another
+//! formal) is refused (`networks.request_fits_declaration`).
 
 use std::convert::Infallible;
 use std::pin::Pin;
@@ -26,7 +27,16 @@ type Reply = Pin<Box<dyn Stream<Item = Result<Buffer, Status>> + Send>>;
 
 /// Why the node refuses `network`, or nothing if it fits the declaration.
 fn refusal(network: &Network) -> Option<&'static str> {
-    let value = network.domain.as_ref().map(|d| d.value.clone())?;
+    let declared = network::domain(TAG, &[])
+        .unwrap()
+        .descriptor
+        .unwrap()
+        .formal;
+    let domain = network.domain.as_ref()?;
+    if domain.descriptor.as_ref().map(|d| &d.formal) != Some(&declared) {
+        return Some("the kind of the domain is not the declared kind");
+    }
+    let value = domain.value.clone();
     let body = String::from_utf8(value).ok()?;
     let get = |key: &str| {
         body.lines()
@@ -152,13 +162,15 @@ async fn gateway() -> Gateway {
     Gateway::from_channel(channel)
 }
 
+const TAG: &str = "postgres:personal-nutrition";
+
 const FIXED: [(&str, &str); 2] = [
     ("db.engine", "postgresql"),
     ("db.schema", "personal-nutrition"),
 ];
 
 fn ask(pairs: &[(&str, &str)]) -> Network {
-    network::request(&["postgres:personal-nutrition"], "", pairs, &["postgresql"]).unwrap()
+    network::request(TAG, pairs, &["postgresql"]).unwrap()
 }
 
 #[tokio::test]
@@ -167,13 +179,7 @@ async fn a_request_that_fits_is_answered_with_every_port() {
     let mut pairs = FIXED.to_vec();
     pairs.push(("db.cluster", "abc"));
     let resolved = g.resolve_network(ask(&pairs)).await.unwrap();
-    let tags = resolved
-        .network
-        .and_then(|n| n.domain)
-        .and_then(|d| d.descriptor)
-        .map(|d| d.tags)
-        .unwrap_or_default();
-    assert_eq!(tags, ["postgres:personal-nutrition"]);
+    assert_eq!(resolved.network.and_then(|n| n.domain), ask(&pairs).domain);
     let slots = network::slots(&resolved.peer_instances[0]);
     let ports: Vec<_> = slots.iter().map(|s| s.internal_port).collect();
     assert_eq!(ports, [5432, 9187]);
@@ -205,10 +211,20 @@ async fn a_request_that_changes_or_drops_a_fixed_key_is_refused() {
 }
 
 #[tokio::test]
+async fn a_request_of_another_kind_is_refused() {
+    let g = gateway().await;
+    let mut pairs = FIXED.to_vec();
+    pairs.push(("db.cluster", "abc"));
+    let other = network::request("db.example.com", &pairs, &[]).unwrap();
+    let e = g.resolve_network(other).await.unwrap_err();
+    assert!(e.to_string().contains("kind"), "{e}");
+}
+
+#[tokio::test]
 async fn a_variable_that_is_not_filled_never_reaches_the_node() {
     let mut pairs = FIXED.to_vec();
     pairs.push(("db.cluster", "${NUTRITION_DB_CLUSTER}"));
-    assert!(network::request(&["t"], "", &pairs, &[]).is_err());
+    assert!(network::request("t", &pairs, &[]).is_err());
 
     // And if a caller builds the body by hand, the node refuses it.
     let g = gateway().await;

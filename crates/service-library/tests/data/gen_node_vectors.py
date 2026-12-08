@@ -5,7 +5,8 @@ Run from the nodo checkout, with its interpreter (protobuf below 7):
     cd /path/to/nodo && PYTHONDONTWRITEBYTECODE=1 venv/bin/python \
         /path/to/service-library/crates/service-library/tests/data/gen_node_vectors.py OUT_DIR
 
-It writes OUT_DIR/node_receipts.json and OUT_DIR/node_vectors.json. Every message is signed
+It writes OUT_DIR/node_receipts.json, OUT_DIR/node_vectors.json and
+OUT_DIR/node_domains.json (``network_domain.from_service_json`` and ``same_domain``). Every message is signed
 with ``signed.wrap_with`` of nodo (``src/identity/signed.py``), and every digest and hash is
 computed by the functions of nodo (``execution_receipt``, ``statement_signature``,
 ``signed_offer``, ``offchain_proof``, ``fault_proofs``, ``ledger``, ``terms``). The key is a
@@ -33,7 +34,7 @@ from src.identity import signed  # noqa: E402
 from src.identity import statement_signature as ss  # noqa: E402
 from src.reputation_system import fault_proofs, offchain_proof  # noqa: E402
 from src.tunneling.rpc_tunnel import tunnel_request  # noqa: E402
-from src.utils import hashing, quantities, terms  # noqa: E402
+from src.utils import hashing, network_domain, quantities, terms  # noqa: E402
 from src.utils.cost_functions import signed_offer  # noqa: E402
 from src.utils.cost_functions.architecture_resources import architecture_descriptors  # noqa: E402
 from src.utils.descriptor_file import formal_id  # noqa: E402
@@ -361,6 +362,73 @@ def refs():
     }
 
 
+# -- Domains of networks -------------------------------------------------------------------
+# `network_domain.from_service_json` with `first_block_of(tag)`, as the packer of nodo builds
+# `Service.Network.domain` (`zip_with_dockerfile.py`). The example configuration gives the
+# first block of the main chain of Ergo, and none for Bitcoin.
+
+DOMAIN_CASES = [
+    ("*", {}),
+    ("api.example.com", {}),
+    ("api.example.com", {"port": "443"}),
+    ("postgres:personal-nutrition", {"db.cluster": "abc", "db.engine": "postgresql",
+                                     "db.schema": "personal-nutrition"}),
+    ("nutrition", {"name": "other"}),
+    ("Api.Example.com", {}),
+    ("pow:ergo", {}),
+    ("pow:ergo", {"pow.chain": "ergo", "pow.block_id": "ab" * 32}),
+    ("pow:bitcoin", {"pow.first_block": "00" * 32}),
+]
+
+DOMAIN_ERRORS = [
+    ("*", {"port": "1"}),
+    ("pow:doge", {}),
+    ("pow:ergo", {"pow.chain": "bitcoin"}),
+]
+
+
+def network_of(policy) -> pb.Service.Network:
+    n = pb.Service.Network()
+    n.domain.CopyFrom(policy)
+    return n
+
+
+def domains():
+    cases = []
+    for tag, pairs in DOMAIN_CASES:
+        formal = network_domain.encode_value(pairs) if pairs else b""
+        policy = network_domain.from_service_json(
+            tag, formal, first_block=network_domain.first_block_of(tag))
+        cases.append({"tag": tag, "pairs": pairs, "bytes": raw(policy),
+                      "kind": network_domain.kind_of(network_of(policy))})
+    errors = []
+    for tag, pairs in DOMAIN_ERRORS:
+        try:
+            network_domain.from_service_json(
+                tag, network_domain.encode_value(pairs),
+                first_block=network_domain.first_block_of(tag))
+        except ValueError:
+            errors.append({"tag": tag, "pairs": pairs})
+            continue
+        raise AssertionError(f"nodo took {tag} {pairs}")
+    # `same_domain` (`networks.local_network_instances`: who is a member) for pairs of
+    # domains: the first two differ only in the tags and the prose of the descriptor.
+    base = network_domain.from_service_json("postgres:x", b"")
+    other_text = pb.Policy()
+    other_text.CopyFrom(base)
+    other_text.descriptor.tags[:] = ["something-else"]
+    other_text.descriptor.prose = "any prose"
+    no_formal = pb.Policy()
+    no_formal.CopyFrom(base)
+    no_formal.descriptor.ClearField("formal")
+    other_value = network_domain.from_service_json("postgres:y", b"")
+    other_kind = network_domain.from_service_json("a.example.com", b"")
+    same = [{"a": raw(base), "b": raw(b),
+             "same": network_domain.same_domain(network_of(base), network_of(b))}
+            for b in (other_text, no_formal, other_value, other_kind, base)]
+    return {"cases": cases, "errors": errors, "same_domain": same}
+
+
 def main():
     vectors = {
         "seed": SEED.hex(), "peer_id": PEER_ID, "statements": statements(),
@@ -377,6 +445,9 @@ def main():
         f.write("\n")
     with open(os.path.join(OUT, "node_receipts.json"), "w") as f:
         json.dump(receipts(), f, indent=1, sort_keys=True)
+        f.write("\n")
+    with open(os.path.join(OUT, "node_domains.json"), "w") as f:
+        json.dump(domains(), f, indent=1, sort_keys=True)
         f.write("\n")
 
 
