@@ -2,17 +2,13 @@
 //!
 //! `tests/data/node_vectors.json` and `tests/data/node_receipts.json` are made by
 //! `tests/data/gen_node_vectors.py`, which runs the real digest and signature functions of nodo
-//! (`/home/jse/Escritorio/nodo`, `celaut.proto` sha256 4c48c295...) with the fixed key
+//! (celaut-project/nodo c2a61f6f, the commit of `celaut-proto/protos/SOURCE`) with the fixed key
 //! `000102..1f`. Each message is stored as protobuf bytes, so the test also reads the wire of
 //! nodo with the prost types of this library: a field with a different number gives a
 //! different digest, and fails here.
 //!
 //! Every check is a cross-check: the expected value comes from Python, and this crate computes
 //! it again, or verifies the signature that Python made.
-//!
-//! TODO(phase3): the vectors are still those of nodo 4c48c295 (before the `Signed` envelope
-//! of nodo c2a61f6f): `gen_node_vectors.py` and the two files are made again in phase 3. Until
-//! then the tests that read a signed message of the files fail.
 
 use std::collections::BTreeMap;
 
@@ -237,6 +233,12 @@ fn the_receipts_of_the_node_digest_and_verify_through_the_wire() {
     for (name, case) in all.as_object().unwrap() {
         let r: Signed = decode(case);
         assert_eq!(receipt::receipt_digest(&r), text(case, "digest"), "{name}");
+        // Read as `execution_receipt.read` reads it, the ObserveCheckpoint too.
+        let read = receipt::read(&r).unwrap();
+        assert_eq!(read.kind, text(case, "kind"), "{name}");
+        assert_eq!(read.plane, text(case, "plane"), "{name}");
+        assert_eq!(read.coverage, text(case, "coverage"), "{name}");
+        assert_eq!(read.execution_name, text(case, "execution_name"), "{name}");
         assert_eq!(
             receipt::problems(&r, None, None, None),
             Vec::<String>::new(),

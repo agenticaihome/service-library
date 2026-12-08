@@ -5,10 +5,9 @@
 //! `node_vectors.rs` checks more statements, from the same code, through the bytes of the
 //! protobuf.
 //!
-//! TODO(phase3): `HASHES` are the hashes of the movements of nodo 4c48c295; nodo c2a61f6f
-//! hashes the protobuf bytes of a movement (`ledger.message_hash`), so they are made again in
-//! phase 3, with the vectors. A statement is a `Signed` (`statement_signature.py`): the old
-//! digests and signature of the statement have no counterpart.
+//! `HASHES` are the hashes of the movements of `vector_movements` by nodo c2a61f6f
+//! (`ledger.message_hash` of the same `BalanceMovement`, the kind with only the formal of its
+//! file). A statement is a `Signed` (`statement_signature.py`).
 
 use celaut_proto::celaut::{
     Amount, BalanceMovement, BalanceStatement, BalanceStatementRequest, Descriptor, Peer, Policy,
@@ -30,10 +29,10 @@ const CHILD: &str = "407e5db0b61e39e7eeeef075270dbf0d1f60f8cb6f9a56493fca5a6f464
 const ACCOUNT: &str = "707f5710da5b6e024393aa806427f0331905f9fc894d205a365c0b79bf3fc481";
 const GENESIS: &str = "4e3977840f3f19220cb66feb8cde682426b9a59759d5bf3f5136b8e9b712774a";
 const HASHES: [&str; 4] = [
-    "d8ea596e8c3a1c055558447ac715cf0561a698ee63e3e894fcaa542e468b7552",
-    "8d3fa7af31d646e24ea3a56fe6cf3ac4b5f802cb6128851dba405771b9080716",
-    "ae6ca76d104952b3005d25afbaa3e6a766b444137185d5786844d4be6cda7b1e",
-    "d1826e9d6c4b19f8e535061e7e9f01351adcef405318f212d0dbcc2b7515ebbf",
+    "bacaff58750df513f44924c38f5d88f9031f4587b3f58d94c0a29f6d33f6c163",
+    "6d165438407c5a02b0df264c2bbf2e7b63f3093250195b6d76754a1bf6be686f",
+    "3598d35d0a071fff335739c7f9e419e517856e0b17d46f8c58b824510bcbf5e6",
+    "bc595cedc4bfb18f748973775cfbd99c6412051c7545123bafdba7e70de59cb8",
 ];
 const NOW: i64 = 1700001001;
 

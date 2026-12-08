@@ -895,8 +895,8 @@ mod tests {
     //! (nodo#593) that the receipts of nodo c2a61f6f keep: the name of an execution, the
     //! environment variables and the chains. The receipts are signed here with the key
     //! `000102..1f` (`crate::signing::seal`).
-    // TODO(phase3): the vectors of the signed receipts of nodo c2a61f6f
-    // (`tests/data/node_receipts.json`) are regenerated in phase 3.
+    //! The signed receipts of nodo c2a61f6f (`tests/data/node_receipts.json`) are read in
+    //! `tests/node_vectors.rs`.
 
     use super::*;
     use crate::gateway::SHA3_256_TYPE;
