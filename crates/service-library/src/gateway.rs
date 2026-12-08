@@ -10,6 +10,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use bee_rpc::frame::{ParseOptions, Part};
+use celaut_proto::celaut::chat::{ChatAck, ChatMessage};
 use celaut_proto::celaut::configuration_file::NetworkResolution;
 use celaut_proto::celaut::service::Network;
 use celaut_proto::celaut::{
@@ -18,6 +19,7 @@ use celaut_proto::celaut::{
     TokenMessage, TunnelRequest,
 };
 use prost::Message;
+use tonic::codegen::http::uri::PathAndQuery;
 use tonic::transport::{Channel, Endpoint};
 
 use crate::error::is_unreachable;
@@ -342,23 +344,71 @@ impl Gateway {
         }
     }
 
-    /// `Chat`: send a text message to the operator of the node.
+    /// `celaut.chat.Chat/Send`: send a text message to the operator of the node, in the
+    /// conversation `conversation_id` of the client (0 opens one; `topic` is kept only
+    /// then). The answer is the `ChatAck` of the node, with the entry that it stored as
+    /// its receipt.
     ///
-    /// Not available: nodo moved the chat out of `celaut.Gateway` to the extension service
-    /// `celaut.chat.Chat` (`contract/extensions/chat.proto`), which this library does not
-    /// generate yet. It always gives an error.
-    // TODO(phase3): call `celaut.chat.Chat/Send` once the extension protos are vendored
-    // (questions_phase2.md, Q2).
+    /// The chat is an extension of a node (`contract/extensions/chat.proto`): a plain gRPC
+    /// service, with no bee-rpc (nodo `src/utils/bee_client.py` `chat`). A node that does
+    /// not serve it answers `UNIMPLEMENTED`.
     pub async fn chat(
         &self,
-        _client_id: &str,
-        _body: &str,
-        _conversation_id: Option<&str>,
-    ) -> Result<(), Error> {
-        Err(Error::Protocol(
-            "chat moved to the extension service celaut.chat.Chat, which this library does not speak yet"
-                .to_string(),
-        ))
+        client_id: &str,
+        body: &str,
+        conversation_id: u64,
+        topic: Option<&str>,
+    ) -> Result<ChatAck, Error> {
+        let message = ChatMessage {
+            client_id: client_id.to_string(),
+            conversation_id,
+            topic: topic.map(str::to_string),
+            body: body.to_string(),
+            service: Vec::new(),
+        };
+        let mut request = tonic::Request::new(message);
+        request.set_timeout(CALL_TIMEOUT);
+        let operation = "sending a chat message";
+        let mut client = self.typed_client(operation).await?;
+        client
+            .unary(
+                request,
+                PathAndQuery::from_static("/celaut.chat.Chat/Send"),
+                tonic_prost::ProstCodec::<ChatMessage, ChatAck>::default(),
+            )
+            .await
+            .map(tonic::Response::into_inner)
+            .map_err(|status| Self::failed_status(operation, status))
+    }
+
+    /// A client of plain gRPC on the channel of the gateway, for the extension services of
+    /// a node (`contract/extensions/`), once the channel is ready.
+    pub(crate) async fn typed_client(
+        &self,
+        operation: &str,
+    ) -> Result<tonic::client::Grpc<Channel>, Error> {
+        let mut client = tonic::client::Grpc::new(self.channel.clone());
+        client.ready().await.map_err(|e| Error::Gateway {
+            operation: operation.to_string(),
+            attempts: 1,
+            unreachable: true,
+            message: e.to_string(),
+        })?;
+        Ok(client)
+    }
+
+    /// The error of a plain gRPC call that the node answered with `status`. A time limit or
+    /// an unavailable node is unreachable.
+    pub(crate) fn failed_status(operation: &str, status: tonic::Status) -> Error {
+        Error::Gateway {
+            operation: operation.to_string(),
+            attempts: 1,
+            unreachable: matches!(
+                status.code(),
+                tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
+            ),
+            message: status.to_string(),
+        }
     }
 
     /// The channel of the gateway, for the tunnel.

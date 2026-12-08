@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use celaut_proto::celaut::chat::ChatEntry;
+use celaut_proto::celaut::observe::observe_event;
 use celaut_proto::celaut::{
     Amount, BytesKeyValue, Configuration, ServiceInstance as Started, Signed,
 };
@@ -25,6 +27,7 @@ use service_library::observe::ObserveOptions;
 use service_library::offer::{self, CheckedOffer, OfferFault};
 use service_library::package::{self, PackageInfo};
 use service_library::packer::Packer;
+use service_library::receipt;
 use service_library::resources::Resizer;
 use service_library::statement::{KeptHead, StatementError};
 use service_library::verifier::{Expectation, Verifier, VerifierConfig, VerifierError};
@@ -99,8 +102,11 @@ Commands:
   resolve   --tag T... [--formal K=V]... [--protocol P]... [--prose TEXT]
                                the members of a network: {tags, peers}. The node also
                                opens their addresses in your firewall (a grant)
-  chat      --client-id ID [--conversation C] <text>
-                               a message to the operator of the node
+  chat      --client-id ID [--conversation N] [--topic T] <text>
+                               a message to the operator of the node, in the conversation N
+                               (0 or none opens one, named by T): {stored, reason,
+                               conversation, sequence, entry}. entry is the Signed ChatEntry of
+                               the node (hex), its receipt
 
 DEP, one of:
   --name NAME                  an entry of <root>/.dependencies, carried under <root>
@@ -673,6 +679,66 @@ fn mu(a: Option<&Amount>) -> Res<String> {
     Ok(amount(a)?.to_string())
 }
 
+/// The fields of an event of `observe`, for a reader (`contract/extensions/observe.proto`).
+fn event_data(payload: &observe_event::Payload) -> Value {
+    use observe_event::Payload;
+    match payload {
+        Payload::Session(s) => json!({
+            "instance_id": s.instance_id,
+            "tag": s.tag,
+            "capture_mode": s.capture_mode,
+            "degraded_reason": s.degraded_reason,
+            "link_type": s.link_type,
+            "snaplen": s.snaplen,
+            "balance": s.balance,
+        }),
+        Payload::Metrics(m) => json!({
+            "alive": m.alive,
+            "cpu_percent": m.cpu_percent,
+            "cpu_peak_percent": m.cpu_peak_percent,
+            "mem_bytes": m.mem_bytes,
+            "mem_peak_bytes": m.mem_peak_bytes,
+            "disk_read_bytes": m.disk_read_bytes,
+            "disk_write_bytes": m.disk_write_bytes,
+            "net_rx_bytes": m.net_rx_bytes,
+            "net_tx_bytes": m.net_tx_bytes,
+            "net_rx_packets": m.net_rx_packets,
+            "net_tx_packets": m.net_tx_packets,
+            "balance": m.balance,
+        }),
+        Payload::Packet(p) => json!({
+            "direction": p.direction,
+            "transport": p.transport,
+            "protocol": p.protocol,
+            "tcp_flags": p.tcp_flags,
+            "src": p.src,
+            "dst": p.dst,
+            "frame_len": p.frame_len,
+            "peer_kind": p.peer_kind,
+            "peer_instance_id": p.peer_instance_id,
+            "peer_tag": p.peer_tag,
+            "peer_relationship": p.peer_relationship,
+            "peer_host": p.peer_host,
+            "source": p.source,
+            "frame_timestamp": p.frame_timestamp,
+        }),
+        Payload::Notice(n) => json!({ "message": n.message, "degraded": n.degraded }),
+        // A Signed ObserveCheckpoint: its fields, and why it is not valid (empty: valid).
+        Payload::Receipt(r) => match receipt::read(r) {
+            Some(c) => json!({
+                "kind": c.kind,
+                "plane": c.plane,
+                "seq": c.seq,
+                "coverage": c.coverage,
+                "capture_mode": c.capture_mode,
+                "degraded_reason": c.degraded_reason,
+                "problems": receipt::problems(r, None, None, None),
+            }),
+            None => json!({ "problems": receipt::problems(r, None, None, None) }),
+        },
+    }
+}
+
 async fn run(args: Args) -> Res<Value> {
     let ctx = Context {
         config_path: PathBuf::from(args.value("config").unwrap_or(DEFAULT_CONFIG_PATH)),
@@ -1104,10 +1170,13 @@ async fn run(args: Args) -> Res<Value> {
             let mut observation = ctx.gateway()?.observe(&token, options).await?;
             let mut out = tokio::io::stdout();
             while let Some(event) = observation.events.recv().await {
-                // TODO(phase3): the events are `celaut.observe.ObserveEvent`, which this
-                // library does not read yet (questions_phase2.md, Q2).
                 let event = event?;
-                let line = json!({ "event": hex::encode(&event) });
+                let line = json!({
+                    "time": event.time,
+                    "kind": event.kind,
+                    "data": event.payload.as_ref().map(event_data),
+                    "payload": event.payload.map(|p| format!("{p:?}")),
+                });
                 out.write_all(format!("{line}\n").as_bytes()).await?;
                 out.flush().await?;
             }
@@ -1188,11 +1257,30 @@ async fn run(args: Args) -> Res<Value> {
             let client_id = args
                 .value("client-id")
                 .ok_or_else(|| usage("chat needs --client-id"))?;
+            let conversation = match args.value("conversation") {
+                Some(n) => n
+                    .parse::<u64>()
+                    .map_err(|_| usage("--conversation is a number"))?,
+                None => 0,
+            };
             let body = args.words[1..].join(" ");
-            ctx.gateway()?
-                .chat(client_id, &body, args.value("conversation"))
+            let ack = ctx
+                .gateway()?
+                .chat(client_id, &body, conversation, args.value("topic"))
                 .await?;
-            Ok(json!({ "stored": true }))
+            // The entry is read only when its signature verifies as a ChatEntry.
+            let entry = ack
+                .entry
+                .as_ref()
+                .and_then(service_library::signing::open_content::<ChatEntry>)
+                .map(|(_, e)| e);
+            Ok(json!({
+                "stored": ack.stored,
+                "reason": ack.reason,
+                "conversation": entry.as_ref().map(|e| e.conversation_id),
+                "sequence": entry.as_ref().map(|e| e.sequence),
+                "entry": ack.entry.map(|e| hex::encode(e.encode_to_vec())),
+            }))
         }
         other => Err(usage(format!("{other:?} is not a command (see --help)"))),
     }

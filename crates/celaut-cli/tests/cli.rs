@@ -11,6 +11,9 @@ use std::task::{Context, Poll};
 use bee_rpc::buffer::Buffer;
 use bee_rpc::frame::{serialize_part, ParseOptions, Parser, Part};
 use celaut_proto::celaut::instance::UriSlot;
+use celaut_proto::celaut::observe::{
+    observe_event, ObserveCheckpoint, ObserveEvent, ObserveRequest,
+};
 use celaut_proto::celaut::service::{api::Slot, Api};
 use celaut_proto::celaut::{
     configuration_file::NetworkResolution, service::Network, Amount, BalanceMovement,
@@ -359,6 +362,122 @@ where
     }
 }
 
+/// The extension `celaut.observe.Observe` of the node (`contract/extensions/observe.proto`):
+/// plain gRPC. `Watch` sends a session, a packet and a receipt, then ends.
+#[derive(Clone)]
+struct Observe;
+
+impl tonic::server::NamedService for Observe {
+    const NAME: &'static str = "celaut.observe.Observe";
+}
+
+struct Watch;
+
+type Events = Pin<Box<dyn Stream<Item = Result<ObserveEvent, Status>> + Send>>;
+
+/// A valid `Signed` `ObserveCheckpoint` of the key `SEED` (`execution_receipt._shape`).
+fn observe_checkpoint() -> Signed {
+    let blake2b =
+        |data: &[u8]| hex::decode(service_library::receipt::blake2b_256_hex(data)).unwrap();
+    let hash = |data: &[u8]| {
+        Some(celaut_proto::celaut::Hash {
+            r#type: blake2b(b""),
+            value: blake2b(data),
+        })
+    };
+    let chain = |head: &[u8]| {
+        Some(celaut_proto::celaut::EventChain {
+            events: 0,
+            bytes: 0,
+            head: hash(head),
+        })
+    };
+    let checkpoint = ObserveCheckpoint {
+        ts: 1,
+        execution_name: hash(b"name"),
+        session: vec![7; 16],
+        seq: 1,
+        close: false,
+        into_instance: chain(b"in"),
+        from_instance: chain(b"out"),
+        coverage: "counters-only".into(),
+        capture_mode: "counters".into(),
+        degraded_reason: String::new(),
+    };
+    service_library::signing::seal(
+        &SEED,
+        "celaut.observe.ObserveCheckpoint",
+        checkpoint.encode_to_vec(),
+    )
+    .unwrap()
+}
+
+impl tonic::server::ServerStreamingService<ObserveRequest> for Watch {
+    type Response = ObserveEvent;
+    type ResponseStream = Events;
+    type Future = BoxFuture<tonic::Response<Events>, Status>;
+
+    fn call(&mut self, request: tonic::Request<ObserveRequest>) -> Self::Future {
+        use observe_event::{Packet, Payload, Session};
+        let request = request.into_inner();
+        let event = |kind: &str, payload: Payload| ObserveEvent {
+            time: "12:00:00".into(),
+            kind: kind.into(),
+            payload: Some(payload),
+        };
+        let mut events = vec![event(
+            "session",
+            Payload::Session(Session {
+                instance_id: request.instance_id.clone(),
+                capture_mode: "pcap".into(),
+                ..Default::default()
+            }),
+        )];
+        if request.include_packets {
+            events.push(event(
+                "packet",
+                Payload::Packet(Packet {
+                    direction: "IN".into(),
+                    peer_kind: "external".into(),
+                    peer_host: "93.184.216.34".into(),
+                    raw_frame: vec![1, 2, 3],
+                    ..Default::default()
+                }),
+            ));
+        }
+        if request.include_receipts {
+            events.push(event("receipt", Payload::Receipt(observe_checkpoint())));
+        }
+        Box::pin(async move {
+            let stream: Events = Box::pin(tokio_stream::iter(events.into_iter().map(Ok)));
+            Ok(tonic::Response::new(stream))
+        })
+    }
+}
+
+impl<B> Service<http::Request<B>> for Observe
+where
+    B: Body + Send + 'static,
+    B::Error: Into<StdError> + Send + 'static,
+{
+    type Response = http::Response<tonic::body::Body>;
+    type Error = Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        Box::pin(async move {
+            let codec = tonic_prost::ProstCodec::<ObserveEvent, ObserveRequest>::default();
+            Ok(tonic::server::Grpc::new(codec)
+                .server_streaming(Watch, request)
+                .await)
+        })
+    }
+}
+
 /// A node, and a directory with its `__config__` and the pool file.
 async fn node() -> (Arc<Counts>, PathBuf) {
     node_with(Offers::Valid).await
@@ -374,6 +493,7 @@ async fn node_with(offers: Offers) -> (Arc<Counts>, PathBuf) {
     tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(Server(counts.clone()))
+            .add_service(Observe)
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
     (counts, dir_for(port))
@@ -813,24 +933,54 @@ async fn verify_reads_nothing_beyond_its_budget_and_needs_one() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-// TODO(phase3): `observe` reads `celaut.observe.Observe`, an extension that this library does
-// not generate yet (questions_phase2.md, Q2). The test of the fields of each event (git
-// history of this file, release 0.10.1) comes back then; until then the command fails.
 #[tokio::test(flavor = "multi_thread")]
-async fn observe_is_not_available_until_the_extension_is_vendored() {
+async fn observe_gives_the_fields_of_each_event_as_json() {
     let (_, dir) = node().await;
     let dep = ["--service", SERVICE, "--root", "/nonexistent"];
     let (_, first) = celaut(&dir, &[&["acquire"][..], &dep].concat()).await;
     let lease = first["lease"].to_string();
-    let (code, error) = celaut(&dir, &["observe", &lease, "--packets"]).await;
-    assert_eq!(code, 1, "{error}");
-    assert!(
-        error["error"]
-            .as_str()
-            .unwrap()
-            .contains("celaut.observe.Observe"),
-        "{error}"
+
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_celaut"))
+        .arg("--config")
+        .arg(dir.join("__config__"))
+        .arg("--state")
+        .arg(dir.join("pool.json"))
+        .args(["observe", &lease, "--packets", "--receipts"])
+        .output()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["kind"], "session");
+    assert_eq!(lines[0]["data"]["capture_mode"], "pcap");
+    assert_eq!(lines[0]["data"]["instance_id"], "token-0");
+    assert_eq!(lines[1]["kind"], "packet");
+    assert_eq!(lines[1]["data"]["direction"], "IN");
+    assert_eq!(lines[1]["data"]["peer_kind"], "external");
+    assert_eq!(lines[1]["data"]["peer_host"], "93.184.216.34");
+    assert!(
+        lines[1]["data"].get("raw_frame").is_none(),
+        "the frame bytes are left out"
+    );
+    assert!(lines[1]["payload"].is_string(), "the old field stays");
+    // The receipt is a Signed ObserveCheckpoint, read and checked as nodo reads it.
+    assert_eq!(lines[2]["kind"], "receipt");
+    assert_eq!(lines[2]["data"]["plane"], "observe");
+    assert_eq!(lines[2]["data"]["kind"], "checkpoint");
+    assert_eq!(lines[2]["data"]["coverage"], "counters-only");
+    assert_eq!(lines[2]["data"]["seq"], 1);
+    assert_eq!(lines[2]["data"]["problems"], serde_json::json!([]));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
