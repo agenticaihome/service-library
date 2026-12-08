@@ -6,7 +6,8 @@ Run from the nodo checkout, with its interpreter (protobuf below 7):
         /path/to/service-library/crates/service-library/tests/data/gen_node_vectors.py OUT_DIR
 
 It writes OUT_DIR/node_receipts.json, OUT_DIR/node_vectors.json,
-OUT_DIR/node_bibliography.json (``bibliography_forms``) and
+OUT_DIR/node_bibliography.json (``bibliography_forms``),
+OUT_DIR/node_chat.json (``chat_entries``) and
 OUT_DIR/node_domains.json (``network_domain.from_service_json`` and ``same_domain``) and
 OUT_DIR/node_slot_trees.json (the trees of slots and networks that the packer builds, and
 ``networks._slot_exposes``). Every message is signed
@@ -374,6 +375,57 @@ def bibliography_forms():
     return out
 
 
+# -- Chat entries (``chat_signature.open_entry``) -----------------------------------------
+
+def chat_entries():
+    """Signed ``ChatEntry`` messages as ``manager.chat`` seals them (``_sealer``: the
+    ``prev_hash`` chain from ``genesis_hash`` and the ``client_ref``), and the verdict of
+    ``chat_signature.open_entry`` for the client ``client-1`` and this node, for a good
+    entry and for each way to fail."""
+    from protos import chat_pb2
+    from src.identity import chat_signature as cs
+    client_id, number = "client-1", 1
+    ref = cs.client_ref(client_id)
+    prev, good = cs.genesis_hash(ref, number), []
+    for sequence, (from_operator, body) in enumerate(
+            [(False, "hello"), (True, "hello, how can I help?")], 1):
+        entry = chat_pb2.ChatEntry(
+            sequence=sequence, conversation_id=number, ts=TS + sequence,
+            from_operator=from_operator, body=body, prev_hash=cs.as_hash(prev),
+            client_ref=cs.as_hash(ref))
+        prev = cs.entry_hash(ref, entry)
+        good.append(wrap(entry))
+    first = cs.content(good[0])
+    other_key = ed25519.Ed25519PrivateKey.from_private_bytes(bytes([9] * 32))
+    other_client = chat_pb2.ChatEntry()
+    other_client.CopyFrom(first)
+    other_client.client_ref.CopyFrom(cs.as_hash(cs.client_ref("client-2")))
+    bad_signature = pb.Signed()
+    bad_signature.CopyFrom(good[0])
+    bad_signature.signature = bytes([good[0].signature[0] ^ 1]) + good[0].signature[1:]
+    # Field 99 (varint 1) is not a field of ChatEntry: protobuf keeps it, and so does the
+    # body that nodo signs.
+    unknown = chat_pb2.ChatEntry.FromString(first.SerializeToString() + bytes([0x98, 0x06, 1]))
+    cases = [
+        ("first", good[0]), ("answer", good[1]),
+        ("wrong_signer", signed.wrap_with(first, other_key)),
+        ("wrong_client_ref", wrap(other_client)),
+        ("bad_signature", bad_signature),
+        ("unknown_field", wrap(unknown)),
+        ("not_a_chat_entry", wrap(pb.StartReceipt(ts=TS))),
+    ]
+    out = []
+    for name, sig in cases:
+        opened = cs.open_entry(sig, ref, PEER_ID)
+        out.append({"name": name, "bytes": raw(sig), "opens": opened is not None,
+                    "sequence": opened.sequence if opened is not None else None,
+                    "body": opened.body if opened is not None else None})
+    thread = chat_pb2.ChatThread(entries=good, latest=len(good))
+    return {"client_id": client_id, "client_ref": ref, "peer_id": PEER_ID,
+            "cases": out, "thread": raw(thread),
+            "entry_hashes": [cs.entry_hash(ref, cs.content(g)) for g in good]}
+
+
 # -- Hashes and references -----------------------------------------------------------------
 
 def refs():
@@ -553,6 +605,9 @@ def main():
         f.write("\n")
     with open(os.path.join(OUT, "node_bibliography.json"), "w") as f:
         json.dump(bibliography_forms(), f, indent=1, sort_keys=True)
+        f.write("\n")
+    with open(os.path.join(OUT, "node_chat.json"), "w") as f:
+        json.dump(chat_entries(), f, indent=1, sort_keys=True)
         f.write("\n")
     with open(os.path.join(OUT, "node_domains.json"), "w") as f:
         json.dump(domains(), f, indent=1, sort_keys=True)

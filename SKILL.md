@@ -176,7 +176,12 @@ packets and the receipt checkpoints); the stream ends when the instance stops, a
 observation that cannot start is one notice that says why. `Gateway::chat` sends a text
 message to the operator of a node, with the `client_id` of this service on that node (the node
 must have it bound to a peer), in the conversation `conversation_id` (a `u64`; 0 opens one, and
-only then is `topic` kept). Observe and chat are extensions of the node
+only then is `topic` kept). `Gateway::chat_thread` reads the thread of the client
+(`GetThread`) and takes an entry only when it passes the check of nodo
+(`chat::open_entry`, `chat_signature.open_entry`): it verifies as a `celaut.chat.ChatEntry`,
+the node of the connection signed it (the pinned `peer_id`, or the key of its signed `Peer`),
+and its `client_ref` is the one of the client; any other entry is kept with its
+`EntryFault`. Observe and chat are extensions of the node
 (`celaut.observe.Observe`, `celaut.chat.Chat`): plain gRPC on the gateway address, not bee-rpc;
 a node that does not serve one answers `UNIMPLEMENTED`.
 

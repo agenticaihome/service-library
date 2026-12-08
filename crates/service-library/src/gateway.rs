@@ -10,7 +10,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use bee_rpc::frame::{ParseOptions, Part};
-use celaut_proto::celaut::chat::{ChatAck, ChatMessage};
+use celaut_proto::celaut::chat::{ChatAck, ChatMessage, ChatThread, ChatThreadRequest};
 use celaut_proto::celaut::configuration_file::NetworkResolution;
 use celaut_proto::celaut::service::Network;
 use celaut_proto::celaut::{
@@ -379,6 +379,62 @@ impl Gateway {
             .await
             .map(tonic::Response::into_inner)
             .map_err(|status| Self::failed_status(operation, status))
+    }
+
+    /// `celaut.chat.Chat/GetThread`: the thread of the client `client_id` as the node gives
+    /// it, the entries with a sequence more than `after_sequence` (0 from the first), with
+    /// no check (nodo `bee_client.get_chat_thread`). It is free. Use [`Gateway::chat_thread`]
+    /// to read the entries.
+    pub async fn signed_chat_thread(
+        &self,
+        client_id: &str,
+        after_sequence: u64,
+    ) -> Result<ChatThread, Error> {
+        let message = ChatThreadRequest {
+            after_sequence,
+            client: Some(Client {
+                client_id: client_id.to_string(),
+                ..Default::default()
+            }),
+        };
+        let mut request = tonic::Request::new(message);
+        request.set_timeout(CALL_TIMEOUT);
+        let operation = "reading the chat thread";
+        let mut client = self.typed_client(operation).await?;
+        client
+            .unary(
+                request,
+                PathAndQuery::from_static("/celaut.chat.Chat/GetThread"),
+                tonic_prost::ProstCodec::<ChatThreadRequest, ChatThread>::default(),
+            )
+            .await
+            .map(tonic::Response::into_inner)
+            .map_err(|status| Self::failed_status(operation, status))
+    }
+
+    /// [`Gateway::signed_chat_thread`] with each entry checked as nodo checks it
+    /// ([`crate::chat::open_entry`], `chat_signature.open_entry`): signed as a
+    /// `celaut.chat.ChatEntry` by the node, for the `client_ref` of `client_id`. The node is
+    /// the `peer_id` that the gateway pins ([`Gateway::with_peer_id`]); with none, the key of
+    /// the signed `Peer` of the node ([`Gateway::verified_peer_info`]). An entry that does not
+    /// pass is kept with its fault.
+    pub async fn chat_thread(
+        &self,
+        client_id: &str,
+        after_sequence: u64,
+    ) -> Result<crate::chat::CheckedThread, Error> {
+        let thread = self.signed_chat_thread(client_id, after_sequence).await?;
+        let peer_id = self.node_peer_id().await?;
+        Ok(crate::chat::check_thread(thread, client_id, &peer_id))
+    }
+
+    /// The `peer_id` that the gateway pins, or else the signer of the `Peer` of the node
+    /// ([`Gateway::verified_peer_info`]): the node that must have signed what it gives.
+    pub async fn node_peer_id(&self) -> Result<String, Error> {
+        match &self.peer_id {
+            Some(pinned) => Ok(pinned.clone()),
+            None => Ok(self.verified_peer_info().await?.0),
+        }
     }
 
     /// A client of plain gRPC on the channel of the gateway, for the extension services of

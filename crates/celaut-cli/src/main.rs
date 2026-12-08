@@ -10,13 +10,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use celaut_proto::celaut::chat::ChatEntry;
 use celaut_proto::celaut::observe::observe_event;
 use celaut_proto::celaut::{
     Amount, BytesKeyValue, Configuration, ServiceInstance as Started, Signed,
 };
 use prost::Message;
 use serde_json::{json, Value};
+use service_library::chat;
 use service_library::config::{grpc_uri, NodeConfig, DEFAULT_CONFIG_PATH};
 use service_library::gateway::{amount, Gateway, Node};
 use service_library::manager::tcp_is_alive;
@@ -111,8 +111,15 @@ Commands:
   chat      --client-id ID [--conversation N] [--topic T] <text>
                                a message to the operator of the node, in the conversation N
                                (0 or none opens one, named by T): {stored, reason,
-                               conversation, sequence, entry}. entry is the Signed ChatEntry of
-                               the node (hex), its receipt
+                               conversation, sequence, entry, fault}. entry is the Signed
+                               ChatEntry of the node (hex), its receipt; conversation and
+                               sequence are read only if the node signed it for ID (fault
+                               says why not)
+  thread    --client-id ID [--after N]
+                               the messages of ID in all its conversations, with a sequence
+                               more than N (0): {latest, peer_id, client_ref, entries}; each
+                               entry {sequence, conversation, from_operator, ts, body, fault,
+                               entry} is read only if the node signed it for ID
 
 DEP, one of:
   --name NAME                  an entry of <root>/.dependencies, carried under <root>
@@ -1271,22 +1278,60 @@ async fn run(args: Args) -> Res<Value> {
                 None => 0,
             };
             let body = args.words[1..].join(" ");
-            let ack = ctx
-                .gateway()?
+            let gateway = ctx.gateway()?;
+            let ack = gateway
                 .chat(client_id, &body, conversation, args.value("topic"))
                 .await?;
-            // The entry is read only when its signature verifies as a ChatEntry.
-            let entry = ack
-                .entry
-                .as_ref()
-                .and_then(service_library::signing::open_content::<ChatEntry>)
-                .map(|(_, e)| e);
+            // The entry is read only when the node signed it for this client
+            // (`chat_signature.open_entry`).
+            let verdict = match &ack.entry {
+                Some(signed) => Some(chat::open_entry(
+                    signed,
+                    &chat::client_ref(client_id),
+                    &gateway.node_peer_id().await?,
+                )),
+                None => None,
+            };
+            let entry = verdict.as_ref().and_then(|v| v.as_ref().ok());
             Ok(json!({
                 "stored": ack.stored,
                 "reason": ack.reason,
-                "conversation": entry.as_ref().map(|e| e.conversation_id),
-                "sequence": entry.as_ref().map(|e| e.sequence),
+                "conversation": entry.map(|e| e.conversation_id),
+                "sequence": entry.map(|e| e.sequence),
                 "entry": ack.entry.map(|e| hex::encode(e.encode_to_vec())),
+                "fault": verdict.and_then(|v| v.err()).map(|e| e.to_string()),
+            }))
+        }
+        "thread" => {
+            let client_id = args
+                .value("client-id")
+                .ok_or_else(|| usage("thread needs --client-id"))?;
+            let after = match args.value("after") {
+                Some(n) => n.parse::<u64>().map_err(|_| usage("--after is a number"))?,
+                None => 0,
+            };
+            let thread = ctx.gateway()?.chat_thread(client_id, after).await?;
+            let entries: Vec<Value> = thread
+                .entries
+                .iter()
+                .map(|e| {
+                    let entry = e.verdict.as_ref().ok();
+                    json!({
+                        "sequence": entry.map(|x| x.sequence),
+                        "conversation": entry.map(|x| x.conversation_id),
+                        "from_operator": entry.map(|x| x.from_operator),
+                        "ts": entry.map(|x| x.ts),
+                        "body": entry.map(|x| x.body.clone()),
+                        "fault": e.verdict.as_ref().err().map(|f| f.to_string()),
+                        "entry": hex::encode(e.signed.encode_to_vec()),
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "latest": thread.latest,
+                "peer_id": thread.peer_id,
+                "client_ref": thread.client_ref,
+                "entries": entries,
             }))
         }
         other => Err(usage(format!("{other:?} is not a command (see --help)"))),

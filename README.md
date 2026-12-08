@@ -15,7 +15,7 @@ The library of a Celaut service, in Rust. It is the rewrite of
 | `service-library::gateway` (more) | `ModifyServiceSystemResources` (`modify_resources`) and `ServiceTunnel` (`tunnel`: one request and one answer). |
 | `service-library::network`, `Gateway::resolve_network` | `ResolveNetwork`: the members of a `Service.Network`, with every port and the protocols it declares for each. The domain is built from one tag of `service.json` as nodo builds it (`network_domain.from_service_json`: the formal of the kind decides), and its bytes are checked against nodo. With protocols, the tree starts at the `tcp` transport as the packer of nodo builds it, so only members on `tcp` are found (checked against `_slot_exposes`). The call is a grant: the node opens the returned addresses in the firewall of the service. Tested against an in-process node. |
 | `service-library::notice` | The notice that the node writes to the service before it stops or hibernates it (nodo#645): `watch_device` reads `/dev/hvc0` once and gives `Notice { verb, deadline }`, `shutdown_on_notice` stops the idle instances of the pool within the time of the notice. A service that does not read the device makes the node wait all its time at each stop. `celaut notice` is the command. Tested on a real pty. |
-| `service-library::observe`, `Gateway::chat` | `celaut.observe.Observe/Observe` as a stream of events, and `celaut.chat.Chat/Send` to the operator of a node (`conversation_id` is a `u64`, 0 opens a conversation with an optional `topic`). Both are extensions of the node: plain gRPC services, with no bee-rpc; a node that does not serve one answers `UNIMPLEMENTED`. Tested against an in-process node. |
+| `service-library::observe`, `chat`, `Gateway::chat`, `Gateway::chat_thread` | `celaut.observe.Observe/Observe` as a stream of events, `celaut.chat.Chat/Send` to the operator of a node (`conversation_id` is a `u64`, 0 opens a conversation with an optional `topic`), and `celaut.chat.Chat/GetThread`, the thread of the client with each entry checked as nodo checks it (`chat::open_entry`, nodo `chat_signature.open_entry`: signed as a `celaut.chat.ChatEntry` by the node, for the `client_ref` of the client; `EntryFault` says why not). Both are extensions of the node: plain gRPC services, with no bee-rpc; a node that does not serve one answers `UNIMPLEMENTED`. Tested against an in-process node. |
 | `service-library::tunnel` | A streaming `ServiceTunnel` (`TunnelRequest{token, port, policies}`; the receipts setting is a policy, written as nodo writes it) with the check of the signed checkpoints of the node, ported from chatui and tested against an in-process node that lies. |
 | `service-library::instance`, `manager` | The pool of dependencies: reuse, idle stop, zombies, `shutdown`; `add_service` by hash and `add_package` from a `.bee` file (checked block by block); `add_directory_package` from `__services__/<hash>` and `__metadata__/<hash>` directories (read with `bee_rpc::store`); per-dependency options; start retries; `Lease::call` records how a call went; LIFO reuse; `tcp_is_alive`; optional check of the start receipt. |
 | `service-library::resources` | `ResourceManager`: a memory pool that asks the node for more (`ModifyServiceSystemResources`) when a lock does not fit and shrinks when it is freed; `lock`, `lock_for`, `try_lock`, `stats`. |
@@ -58,7 +58,7 @@ The instances live in a pool file (`/tmp/celaut/pool.json`, mode 0600; `--state`
 `CELAUT_STATE` to move it), so commands reuse them, and their tokens never leave it: the
 service only sees lease numbers. `celaut --help` lists the rest: `cost` (with the signed offer; `acquire --use-offer` or `--offer HEX|@FILE` sends it in `Configuration.offer`), `stop`, `list`,
 `metrics`, `notice` (the notices of the node to this service, one JSON per line; `--shutdown` stops the pool when one comes), `account` (the signed statement of the own account of this service, within a `--budget` of MU), `verify` (the signed statements of the instances and their children, within a `--budget` of MU), `pack`, `objectives`, `objective`, `covering`, `service-info`, `deposit`, `tunnel` (stdin to a port, the answer to stdout), `observe` (JSON
-lines; `data` holds the fields of the event: the session, the packets with their peer, the notices), `resize`, `chat`, `resolve`, `config`, `inspect`. The start receipt is checked unless
+lines; `data` holds the fields of the event: the session, the packets with their peer, the notices), `resize`, `chat`, `thread`, `resolve`, `config`, `inspect`. The start receipt is checked unless
 `--no-receipt-check`. The `ResourceManager` is not here: it needs a process that stays, and
 `celaut resize --mem` asks the node directly.
 
@@ -188,11 +188,19 @@ texts, prefixes and digests that a node used to sign are gone.
 - `celaut` (CLI): `resolve` takes one `--tag` and refuses `--prose`, its `--protocol` are the
   protocols above `tcp` (see `network::request`), and its `tags` are the
   tags of the kind of the domain; `chat --conversation` is a number (0 or none opens one;
-  new `--topic`); `metrics` gives `hibernated` instead of `suspended`; the `hex` of the offer
-  of `cost`, and `acquire --offer`, are a `Signed` `EstimatedCost`.
+  new `--topic`); `chat` reads `conversation` and `sequence` of the receipt only if the node
+  signed it for the client (new `fault`; with no `--peer-id` it reads the key of the node with
+  `GetPeerInfo`); new `thread --client-id ID [--after N]`; `metrics` gives `hibernated`
+  instead of `suspended`; the `hex` of the offer of `cost`, and `acquire --offer`, are a
+  `Signed` `EstimatedCost`.
 - New: `signing` (`open`, `open_content`, `seal(seed, type_name, content)`,
-  `body_with_seed(seed, type_name, content)`, `decode_exact` with `ExactFault::{NotParsed,
-  NotCanonical}`), `schema`, `descriptors`, `receipt::{read, type_of, ReceiptType, Receipt}`.
+  `body_with_seed(seed, type_name, content)`, `body_with_bibliography`, `check` with
+  `SignedFault::{Unreadable, UnknownScheme, NotVerifiable}`, `decode_exact` with
+  `ExactFault::{NotParsed, NotCanonical}`), `schema`, `descriptors`, `receipt::{read,
+  type_of, ReceiptType, Receipt}`, `chat` (`client_ref`, `open_entry` with
+  `EntryFault::{NotSigned, NotAnEntry, WrongSigner, WrongClient}`, `check_thread`,
+  `CheckedThread`, `CheckedEntry`), `Gateway::{signed_chat_thread, chat_thread,
+  node_peer_id}`.
 
 This list is the only one (the repository has no CHANGELOG). It was made by comparing the
 public items of the rustdoc JSON of `service-library` and `celaut-proto` at 96a0e85 and at

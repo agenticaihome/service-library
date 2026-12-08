@@ -6,8 +6,10 @@ use std::convert::Infallible;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use celaut_proto::celaut::chat::{ChatAck, ChatMessage};
+use celaut_proto::celaut::chat::{ChatAck, ChatMessage, ChatThread, ChatThreadRequest};
 use celaut_proto::celaut::observe::{observe_event, ObserveEvent, ObserveRequest};
+use prost::Message;
+use service_library::chat::EntryFault;
 use service_library::gateway::Gateway;
 use service_library::observe::ObserveOptions;
 use service_library::Error;
@@ -93,6 +95,38 @@ impl tonic::server::UnaryService<ChatMessage> for SendChat {
     }
 }
 
+/// `GetThread`: the thread of `node_chat.json` (made by nodo, `chat_entries`) for the
+/// client `client-1`, and an empty one with `latest` 0 for any other client.
+struct GetThread;
+
+fn nodo_chat() -> serde_json::Value {
+    serde_json::from_str(include_str!("data/node_chat.json")).unwrap()
+}
+
+impl tonic::server::UnaryService<ChatThreadRequest> for GetThread {
+    type Response = ChatThread;
+    type Future = BoxFuture<tonic::Response<ChatThread>, Status>;
+
+    fn call(&mut self, request: tonic::Request<ChatThreadRequest>) -> Self::Future {
+        let r = request.into_inner();
+        Box::pin(async move {
+            let client = r.client.map(|c| c.client_id).unwrap_or_default();
+            let thread = if client == "client-1" && r.after_sequence == 0 {
+                let v = nodo_chat();
+                ChatThread::decode(
+                    hex::decode(v["thread"].as_str().unwrap())
+                        .unwrap()
+                        .as_slice(),
+                )
+                .unwrap()
+            } else {
+                ChatThread::default()
+            };
+            Ok(tonic::Response::new(thread))
+        })
+    }
+}
+
 /// A node that serves the two extensions, or none of them.
 #[derive(Clone)]
 struct Node {
@@ -157,6 +191,12 @@ where
                     let codec = tonic_prost::ProstCodec::<ChatAck, ChatMessage>::default();
                     tonic::server::Grpc::new(codec)
                         .unary(SendChat, request)
+                        .await
+                }
+                "/celaut.chat.Chat/GetThread" if extensions => {
+                    let codec = tonic_prost::ProstCodec::<ChatThread, ChatThreadRequest>::default();
+                    tonic::server::Grpc::new(codec)
+                        .unary(GetThread, request)
                         .await
                 }
                 other => Status::unimplemented(other.to_string()).into_http(),
@@ -245,6 +285,34 @@ async fn chat_sends_the_message_and_gives_the_ack() {
     let ack = g.chat("c1", "", 3, None).await.unwrap();
     assert!(!ack.stored);
     assert_eq!(ack.reason, "empty");
+}
+
+/// `GetThread` gives the thread of the client, and each entry is checked as nodo checks it
+/// (`chat_signature.open_entry`) against the node that the gateway pins.
+#[tokio::test]
+async fn chat_thread_reads_the_thread_and_checks_each_entry() {
+    let v = nodo_chat();
+    let peer_id = v["peer_id"].as_str().unwrap();
+    let g = gateway(true).await.with_peer_id(peer_id);
+    let thread = g.chat_thread("client-1", 0).await.unwrap();
+    assert_eq!(thread.latest, 2);
+    let bodies: Vec<String> = thread
+        .entries
+        .iter()
+        .map(|e| e.verdict.as_ref().unwrap().body.clone())
+        .collect();
+    assert_eq!(bodies, ["hello", "hello, how can I help?"]);
+    let raw = g.signed_chat_thread("client-1", 0).await.unwrap();
+    assert_eq!(raw.entries.len(), 2);
+    let empty = g.chat_thread("client-2", 0).await.unwrap();
+    assert_eq!((empty.latest, empty.entries.len()), (0, 0));
+    // The same entries, with another node pinned: no entry is taken.
+    let g = gateway(true).await.with_peer_id("ab".repeat(32));
+    let thread = g.chat_thread("client-1", 0).await.unwrap();
+    assert!(thread
+        .entries
+        .iter()
+        .all(|e| matches!(e.verdict, Err(EntryFault::WrongSigner { .. }))));
 }
 
 #[tokio::test]

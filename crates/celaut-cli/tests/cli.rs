@@ -10,6 +10,7 @@ use std::task::{Context, Poll};
 
 use bee_rpc::buffer::Buffer;
 use bee_rpc::frame::{serialize_part, ParseOptions, Parser, Part};
+use celaut_proto::celaut::chat::{ChatAck, ChatMessage, ChatThread, ChatThreadRequest};
 use celaut_proto::celaut::instance::UriSlot;
 use celaut_proto::celaut::observe::{
     observe_event, ObserveCheckpoint, ObserveEvent, ObserveRequest,
@@ -485,6 +486,107 @@ where
     }
 }
 
+/// The entries of `node_chat.json`, made by nodo c2a61f6f (`chat_entries`).
+fn nodo_chat() -> Value {
+    serde_json::from_str(include_str!(
+        "../../service-library/tests/data/node_chat.json"
+    ))
+    .unwrap()
+}
+
+fn nodo_chat_bytes(key: &str) -> Vec<u8> {
+    let v = nodo_chat();
+    let text = match key {
+        "thread" => v["thread"].as_str().unwrap().to_string(),
+        _ => v["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == key)
+            .unwrap()["bytes"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    };
+    hex::decode(text).unwrap()
+}
+
+/// The chat of the node: `Send` stores each message and gives the first entry of
+/// `node_chat.json` as its receipt; `GetThread` gives the thread of `node_chat.json`.
+#[derive(Clone)]
+struct Chat;
+
+impl tonic::server::NamedService for Chat {
+    const NAME: &'static str = "celaut.chat.Chat";
+}
+
+struct ChatSend;
+
+impl tonic::server::UnaryService<ChatMessage> for ChatSend {
+    type Response = ChatAck;
+    type Future = BoxFuture<tonic::Response<ChatAck>, Status>;
+
+    fn call(&mut self, _request: tonic::Request<ChatMessage>) -> Self::Future {
+        Box::pin(async move {
+            Ok(tonic::Response::new(ChatAck {
+                stored: true,
+                reason: String::new(),
+                entry: Some(Signed::decode(nodo_chat_bytes("first").as_slice()).unwrap()),
+            }))
+        })
+    }
+}
+
+struct ChatGetThread;
+
+impl tonic::server::UnaryService<ChatThreadRequest> for ChatGetThread {
+    type Response = ChatThread;
+    type Future = BoxFuture<tonic::Response<ChatThread>, Status>;
+
+    fn call(&mut self, _request: tonic::Request<ChatThreadRequest>) -> Self::Future {
+        Box::pin(async move {
+            Ok(tonic::Response::new(
+                ChatThread::decode(nodo_chat_bytes("thread").as_slice()).unwrap(),
+            ))
+        })
+    }
+}
+
+impl<B> Service<http::Request<B>> for Chat
+where
+    B: Body + Send + 'static,
+    B::Error: Into<StdError> + Send + 'static,
+{
+    type Response = http::Response<tonic::body::Body>;
+    type Error = Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        let path = request.uri().path().to_string();
+        Box::pin(async move {
+            Ok(match path.as_str() {
+                "/celaut.chat.Chat/Send" => {
+                    let codec = tonic_prost::ProstCodec::<ChatAck, ChatMessage>::default();
+                    tonic::server::Grpc::new(codec)
+                        .unary(ChatSend, request)
+                        .await
+                }
+                "/celaut.chat.Chat/GetThread" => {
+                    let codec = tonic_prost::ProstCodec::<ChatThread, ChatThreadRequest>::default();
+                    tonic::server::Grpc::new(codec)
+                        .unary(ChatGetThread, request)
+                        .await
+                }
+                other => Status::unimplemented(other.to_string()).into_http(),
+            })
+        })
+    }
+}
+
 /// A node, and a directory with its `__config__` and the pool file.
 async fn node() -> (Arc<Counts>, PathBuf) {
     node_with(Offers::Valid).await
@@ -501,6 +603,7 @@ async fn node_with(offers: Offers) -> (Arc<Counts>, PathBuf) {
         tonic::transport::Server::builder()
             .add_service(Server(counts.clone()))
             .add_service(Observe)
+            .add_service(Chat)
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
     (counts, dir_for(port))
@@ -1293,4 +1396,87 @@ async fn a_type_id_that_is_not_64_hex_characters_is_refused() {
     }
     let (code, _, stderr) = objectives(&["--result-type-id", "nope"]).await;
     assert_eq!(code, 1, "{stderr}");
+}
+
+/// `thread` reads the thread of the client and checks each entry as nodo checks it
+/// (`chat_signature.open_entry`): with the node that signed them pinned, every entry is
+/// read; with another node pinned, none is.
+#[tokio::test]
+async fn thread_reads_each_entry_that_the_node_signed_for_the_client() {
+    let (_, dir) = node().await;
+    let v = nodo_chat();
+    let peer = v["peer_id"].as_str().unwrap();
+    let (code, out) = celaut(
+        &dir,
+        &["--peer-id", peer, "thread", "--client-id", "client-1"],
+    )
+    .await;
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out["latest"], 2);
+    assert_eq!(out["client_ref"], v["client_ref"]);
+    let entries = out["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1]["body"], "hello, how can I help?");
+    assert_eq!(entries[1]["from_operator"], true);
+    assert!(entries.iter().all(|e| e["fault"].is_null()));
+    let other = "ab".repeat(32);
+    let (code, out) = celaut(
+        &dir,
+        &["--peer-id", &other, "thread", "--client-id", "client-1"],
+    )
+    .await;
+    assert_eq!(code, 0, "{out}");
+    for e in out["entries"].as_array().unwrap() {
+        assert!(e["body"].is_null());
+        assert!(
+            e["fault"].as_str().unwrap().contains("not by the node"),
+            "{e}"
+        );
+    }
+    let (code, _) = celaut(&dir, &["thread", "--client-id", "client-1", "--after", "x"]).await;
+    assert_eq!(code, 2);
+}
+
+/// `chat` reads the receipt of the node only when the node signed it for the client.
+#[tokio::test]
+async fn chat_reads_the_receipt_only_for_the_client() {
+    let (_, dir) = node().await;
+    let v = nodo_chat();
+    let peer = v["peer_id"].as_str().unwrap();
+    let (code, out) = celaut(
+        &dir,
+        &[
+            "--peer-id",
+            peer,
+            "chat",
+            "--client-id",
+            "client-1",
+            "hello",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        (out["conversation"].clone(), out["sequence"].clone()),
+        (1.into(), 1.into())
+    );
+    assert!(out["fault"].is_null());
+    let (code, out) = celaut(
+        &dir,
+        &[
+            "--peer-id",
+            peer,
+            "chat",
+            "--client-id",
+            "client-2",
+            "hello",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{out}");
+    assert!(out["sequence"].is_null());
+    assert!(
+        out["fault"].as_str().unwrap().contains("of the client"),
+        "{out}"
+    );
 }
