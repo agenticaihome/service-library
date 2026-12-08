@@ -102,8 +102,12 @@ Commands:
   resolve   --tag T [--formal K=V]... [--protocol P]...
                                the members of a network: {tags, peers}. T is one tag of
                                service.json (*, pow:<chain>, a host name or a name); tags
-                               are the tags of the kind of the domain. The node also
-                               opens their addresses in your firewall (a grant)
+                               are the tags of the kind of the domain; peers are all the
+                               members, local instances and peers, each with its slots.
+                               --protocol P, bottom first, are the protocols above tcp
+                               that a slot must speak (not tcp, udp or tor-onion-v3).
+                               The node also opens their addresses in your firewall (a
+                               grant)
   chat      --client-id ID [--conversation N] [--topic T] <text>
                                a message to the operator of the node, in the conversation N
                                (0 or none opens one, named by T): {stored, reason,
