@@ -100,11 +100,10 @@ pub fn launch_load(load: &[(&str, u64)]) -> Policy {
 /// each resource (`signed_offer.scarcity_of`, `terms.read_launch_load`): the last promise
 /// with the formal of `launch-load`; empty with no promise or with a value that is not
 /// valid. A value is read only if it is digits of 1_000_000 or less.
-// nodo reads a value with `str.isdigit` and `int`; this reads ASCII digits only, on
-// purpose. It is stricter than nodo and safe: a value that it refuses gives no load for
-// that resource, so `check` says `NoLoad` and the service does not count on the offer (at
-// worst it pays the price of now). Known difference: other Unicode decimal digits
-// (e.g. the Arabic-Indic "\u{663}", which nodo reads as 3) are not read here.
+// Strict ASCII digits are the rule of the contract: a value with any other character (other
+// Unicode decimal digits too, e.g. the Arabic-Indic "\u{661}\u{662}") is not valid, gives no
+// load for that resource, and `check` says `NoLoad`. nodo is being aligned to this rule in its
+// own PR (`terms.read_launch_load` of c2a61f6f still reads with `str.isdigit`).
 pub fn launch_scarcity(offer: &EstimatedCost) -> BTreeMap<&'static str, u64> {
     let formal = descriptor(LAUNCH_LOAD).formal;
     let mut out = BTreeMap::new();
@@ -333,6 +332,37 @@ mod tests {
             [("cpu", 2)]
         );
         assert_eq!(read(&[]), []);
+    }
+
+    /// Strict ASCII digits are the rule of the contract: the Arabic-Indic "١٢" (U+0661
+    /// U+0662) is not a load, so the offer has no load for `mem` and `check` gives `NoLoad`.
+    /// nodo c2a61f6f still reads such digits (`terms.read_launch_load`: `str.isdigit`, then
+    /// `int`, reads 12); nodo gets the strict rule in its own PR, and then it gives no load for
+    /// `mem` too (the value is not valid), so the node ignores the offer. No vector is made
+    /// against that unpinned nodo: this is a unit test of this library.
+    #[test]
+    fn a_load_in_digits_that_are_not_ascii_is_no_load() {
+        let seed = [7u8; 32];
+        let ascii = launch_load(&[("cpu", 1), ("mem", 12), ("disk", 3)]);
+        let mem = &resource_ids()[1];
+        assert_eq!(mem.0, "mem");
+        let text = String::from_utf8(ascii.value.clone()).unwrap();
+        let line = format!("{}=12", mem.1);
+        assert!(text.contains(&line));
+        let arabic = text.replace(&line, &format!("{}=\u{661}\u{662}", mem.1));
+        let offer = |value: String| EstimatedCost {
+            promises: vec![Policy {
+                descriptor: ascii.descriptor.clone(),
+                value: value.into_bytes(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(launch_scarcity(&offer(text.clone())).get("mem"), Some(&12));
+        assert_eq!(launch_scarcity(&offer(arabic.clone())).get("mem"), None);
+        let (peer_id, signed) = seal_with_seed(&offer(text), 100, &seed).unwrap();
+        assert!(check(&signed, &peer_id, 50).is_ok());
+        let (_, signed) = seal_with_seed(&offer(arabic), 100, &seed).unwrap();
+        assert_eq!(check(&signed, &peer_id, 50), Err(OfferFault::NoLoad("mem")));
     }
 
     #[test]

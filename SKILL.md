@@ -68,7 +68,7 @@ may still run: treat it as a leak, not as success.
 **The signed offer (`Configuration.offer`).** `GetServiceEstimatedCost` gives a `Signed`
 `EstimatedCost`: `valid_until` (unix seconds) and the promise `launch-load` (its load for
 `cpu`, `mem` and `disk`, in parts per million; `offer::launch_scarcity` reads ASCII digits
-only, stricter than nodo, so at worst an offer is not used). A node that keeps its offer prices the
+only: strict ASCII is the rule of the contract, and nodo is being aligned). A node that keeps its offer prices the
 instance at that load until `valid_until`, even if its load moves. To use it, send it back in
 `Configuration.offer` of the start. The node keeps the price only if it signed the offer, the
 time is not past, and the figures are those that it computes for this service and these
