@@ -32,6 +32,7 @@ from src.identity import execution_receipt as er  # noqa: E402
 from src.identity import signed  # noqa: E402
 from src.identity import statement_signature as ss  # noqa: E402
 from src.reputation_system import fault_proofs, offchain_proof  # noqa: E402
+from src.tunneling.rpc_tunnel import tunnel_request  # noqa: E402
 from src.utils import hashing, quantities, terms  # noqa: E402
 from src.utils.cost_functions import signed_offer  # noqa: E402
 from src.utils.cost_functions.architecture_resources import architecture_descriptors  # noqa: E402
@@ -277,11 +278,38 @@ def evidence():
         mu_charged=pb.Amount(n="6")))
     ev = pb.FaultEvidence(reason=fault_proofs.reason_descriptor("killed_with_mu"),
                           evidence=[wrap(s), receipt])
+    return evidence_vector(ev)
+
+
+def evidence_vector(ev):
     proven = fault_proofs.check(ev)
     return {"bytes": raw(ev), "digest": fault_proofs.digest(ev),
             "accused": fault_proofs.accused_of(ev),
             "reason": fault_proofs.reason_of(ev.reason),
             "proven": proven is not None}
+
+
+def inconsistent_evidence(unreadable: bool):
+    """A ``FaultEvidence`` of ``statement_inconsistent`` with one page of two movements.
+
+    ``unreadable``: the amount of the second movement is ``05``, which
+    ``integer_text.integer_of`` does not read; by the rule of nodo#704 the page proves
+    nothing (``_prove``: ``_numbers_unreadable``). Else the second movement does not chain
+    to the first (``_chain_problem``), which ``fault_proofs.check`` proves."""
+    ref, ms, _, _ = movements("acct", [("start", 10, "", None), ("refund", -5, "", None)])
+    if unreadable:
+        ms[1].amount.n = "05"
+        ms[1].balance_after.n = "15"
+    else:
+        ms[1].prev_hash.CopyFrom(ledger.to_hash("00" * 32))
+    head = ledger.message_hash(ms[1])
+    s = pb.BalanceStatement(ts=TS, account_ref=ledger.to_hash(ref), from_seq=1, to_seq=2,
+                            head_seq=2, head_hash=ledger.to_hash(head),
+                            balance=pb.Amount(n=ms[1].balance_after.n))
+    s.movements.extend(ms)
+    ev = pb.FaultEvidence(reason=fault_proofs.reason_descriptor("statement_inconsistent"),
+                          evidence=[wrap(s)])
+    return evidence_vector(ev)
 
 
 # -- Hashes and references -----------------------------------------------------------------
@@ -337,7 +365,12 @@ def main():
     vectors = {
         "seed": SEED.hex(), "peer_id": PEER_ID, "statements": statements(),
         "offers": offers(), "peers": peers(), "proofs": proofs(),
-        "fault_evidence": evidence(), "refs": refs(),
+        "fault_evidence": evidence(), "fault_unreadable": inconsistent_evidence(True),
+        "fault_chain": inconsistent_evidence(False),
+        # `tunnel_request(token, slot, receipts=True)`: what a client sends first.
+        "tunnel_request": {"token": "tok", "port": 8080,
+                           "bytes": raw(tunnel_request("tok", 8080, receipts=True))},
+        "refs": refs(),
     }
     with open(os.path.join(OUT, "node_vectors.json"), "w") as f:
         json.dump(vectors, f, indent=1, sort_keys=True)

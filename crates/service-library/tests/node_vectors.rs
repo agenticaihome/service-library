@@ -412,3 +412,139 @@ fn the_hash_of_a_service_is_the_sha3_256_of_nodo() {
         text(r, "sha3_256_hello")
     );
 }
+
+/// The first message of a tunnel, with the port and the setting `receipts`, is the one that
+/// nodo writes (`rpc_tunnel.tunnel_request("tok", 8080, receipts=True)`).
+#[test]
+fn the_tunnel_request_is_the_one_of_nodo() {
+    let v = vectors();
+    let t = &v["tunnel_request"];
+    let port = u16::try_from(t["port"].as_u64().unwrap()).unwrap();
+    let request = service_library::tunnel::handshake(text(t, "token"), port);
+    assert_eq!(hex::encode(request.encode_to_vec()), text(t, "bytes"));
+    assert_eq!(request.port, 8080);
+}
+
+/// `descriptor_file.formal_id`: the id of a formal.
+fn formal_id(formal: &[u8]) -> String {
+    format!(
+        "{}:{}",
+        receipt::blake2b_256_hex(b""),
+        receipt::blake2b_256_hex(formal)
+    )
+}
+
+/// A signed Peer whose architectures name their documents by id (nodo#702): its
+/// bibliography is the one of nodo (`signed.signed_bibliography`: the documents are left
+/// out, the message names them by id), and the verifier of the Peer accepts it.
+#[test]
+fn a_peer_with_documents_by_id_verifies() {
+    let v = vectors();
+    let case = v["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "documents_by_id")
+        .unwrap();
+    let signed: Signed = decode(case);
+    let (peer_id, peer) = peer::verify(&signed).unwrap();
+    assert_eq!(peer_id, text(case, "peer_id"));
+    // `Peer.resources` announces the formal of each architecture.
+    let ids: Vec<String> = peer
+        .resources
+        .iter()
+        .map(|r| formal_id(&r.architecture.as_ref().unwrap().formal))
+        .collect();
+    let expected: Vec<&str> = case["architecture_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i.as_str().unwrap())
+        .collect();
+    assert_eq!(ids, expected);
+    let body = celaut_proto::celaut::signed::Body::decode(signed.body.as_slice()).unwrap();
+    let bibliography: Vec<String> = body
+        .bibliography
+        .iter()
+        .map(|d| formal_id(&d.formal))
+        .collect();
+    let expected: Vec<&str> = case["bibliography_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i.as_str().unwrap())
+        .collect();
+    assert_eq!(bibliography, expected);
+    // Each architecture names a document by an id that is not in the bibliography.
+    let named_only: Vec<&str> = peer
+        .resources
+        .iter()
+        .flat_map(|r| {
+            std::str::from_utf8(&r.architecture.as_ref().unwrap().formal)
+                .unwrap()
+                .split(|c: char| !(c.is_ascii_hexdigit() || c == ':'))
+                .filter(|t| t.len() == 129 && !bibliography.iter().any(|b| b == t))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(!named_only.is_empty());
+}
+
+/// The `FaultEvidence` of nodo c2a61f6f: its digest (`fault_proofs.digest`) and its signer
+/// (`fault_proofs.accused_of`). nodo#704: a page with an amount that is not a canonical
+/// integer proves nothing (`fault_proofs.check` gives None), and this library refuses the
+/// same page by the same rule of `integer_text`; a page whose chain breaks is proven, and
+/// refused here too.
+// TODO(bibliography-scope): the documents that a `FaultEvidence` and its messages carry are
+// not decided: this checks the bytes as nodo writes them now, not a scope.
+#[test]
+fn the_fault_evidences_of_the_node_read_as_nodo_reads_them() {
+    let v = vectors();
+    for (name, refused) in [
+        ("fault_evidence", None),
+        ("fault_unreadable", Some("integer")),
+        ("fault_chain", Some("does not hang")),
+    ] {
+        let case = &v[name];
+        let bytes = hex::decode(text(case, "bytes")).unwrap();
+        let (e, digest) = reputation::read_evidence(&bytes).unwrap();
+        assert_eq!(digest, text(case, "digest"), "{name}");
+        assert_eq!(reputation::evidence_digest(&e), digest, "{name}");
+        for m in &e.evidence {
+            assert!(signing::verify(m), "{name}");
+            assert_eq!(
+                signing::signer_hex(m).unwrap(),
+                text(case, "accused"),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            case["proven"].as_bool().unwrap(),
+            name == "fault_chain",
+            "{name}"
+        );
+        // The statement of the evidence, through the checks of this library.
+        let page = e
+            .evidence
+            .iter()
+            .find(|m| signing::content::<BalanceStatement>(m).is_some_and(|s| s.head_seq > 0))
+            .unwrap();
+        let s = signing::content::<BalanceStatement>(page).unwrap();
+        let request = statement::StatementRequest {
+            token: String::new(),
+            instance_ref: String::new(),
+            from_seq: 1,
+            to_seq: s.head_seq,
+            remaining_hops: 0,
+        };
+        let now = i64::try_from(s.ts).unwrap();
+        let result = statement::verify(&request, text(case, "accused"), page, None, now);
+        match refused {
+            None => assert!(result.is_ok(), "{name}: {result:?}"),
+            Some(word) => {
+                let e = result.unwrap_err().to_string();
+                assert!(e.contains(word), "{name}: {e}");
+            }
+        }
+    }
+}
