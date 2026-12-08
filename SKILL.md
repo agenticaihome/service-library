@@ -196,8 +196,15 @@ A value that is still `${...}` is refused before the call. **The call is a grant
 request fits, the node opens the returned addresses in your firewall. The answer keeps every
 slot with its `internal_port`, its `transport` and its `protocol_stack` as the member declares
 them (`network::slots`). Pick the slot by protocol, never by port number: nobody agrees on
-ports. A port that the member does not declare has no protocol, and it is not guessed. A
-refusal is exit code 1, a node that does not answer is 3.
+ports. A port that the member does not declare has no protocol, and it is not guessed.
+`protocols` (`--protocol`) are the tags of the protocols above the transport, bottom first: the
+tree of the request starts at `tcp` (the descriptor `protocols/address/tcp.descriptor` of nodo,
+with its formal) as the packer of nodo builds the tree of a slot and of a `service.json`
+network, and the node keeps the members with a slot that speaks that path. Only `tcp` is
+supported: a member reached on `udp` or on onion is not found with protocols (without them it
+is), and `tcp`, `udp` or `tor-onion-v3` in `protocols` is an error. A protocol is given by its
+tags only, as the list form of `protocol` / `protocol_stack` in `service.json`. A refusal is exit
+code 1, a node that does not answer is 3.
 
 **The notice before a stop.** A service packed with nodo's packer declares a notice by
 default (`notice_declaration` in `service.json`; `false` turns it off). Before the node stops or

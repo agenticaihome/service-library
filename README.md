@@ -13,7 +13,7 @@ The library of a Celaut service, in Rust. It is the rewrite of
 | `service-library::config` | Reads the `ConfigurationFile` of `/__config__`: the gateway address and the memory limit. |
 | `service-library::gateway` | The calls of a service: `StartService` (by hash), `StopService` (with retries), `ModifyDeposit`, `GetMetrics`, `GetServiceEstimatedCost`. A service sends no `Client`. |
 | `service-library::gateway` (more) | `ModifyServiceSystemResources` (`modify_resources`) and `ServiceTunnel` (`tunnel`: one request and one answer). |
-| `service-library::network`, `Gateway::resolve_network` | `ResolveNetwork`: the members of a `Service.Network`, with every port and the protocols it declares for each. The domain is built from one tag of `service.json` as nodo builds it (`network_domain.from_service_json`: the formal of the kind decides), and its bytes are checked against nodo. The call is a grant: the node opens the returned addresses in the firewall of the service. Tested against an in-process node. |
+| `service-library::network`, `Gateway::resolve_network` | `ResolveNetwork`: the members of a `Service.Network`, with every port and the protocols it declares for each. The domain is built from one tag of `service.json` as nodo builds it (`network_domain.from_service_json`: the formal of the kind decides), and its bytes are checked against nodo. With protocols, the tree starts at the `tcp` transport as the packer of nodo builds it, so only members on `tcp` are found (checked against `_slot_exposes`). The call is a grant: the node opens the returned addresses in the firewall of the service. Tested against an in-process node. |
 | `service-library::notice` | The notice that the node writes to the service before it stops or hibernates it (nodo#645): `watch_device` reads `/dev/hvc0` once and gives `Notice { verb, deadline }`, `shutdown_on_notice` stops the idle instances of the pool within the time of the notice. A service that does not read the device makes the node wait all its time at each stop. `celaut notice` is the command. Tested on a real pty. |
 | `service-library::observe`, `Gateway::chat` | `celaut.observe.Observe/Observe` as a stream of events, and `celaut.chat.Chat/Send` to the operator of a node (`conversation_id` is a `u64`, 0 opens a conversation with an optional `topic`). Both are extensions of the node: plain gRPC services, with no bee-rpc; a node that does not serve one answers `UNIMPLEMENTED`. Tested against an in-process node. |
 | `service-library::tunnel` | A streaming `ServiceTunnel` (`TunnelRequest{token, port, policies}`; the receipts setting is a policy, written as nodo writes it) with the check of the signed checkpoints of the node, ported from chatui and tested against an in-process node that lies. |
@@ -113,6 +113,7 @@ Python made. A change of a field number, of a schema or of a formal fails there.
 | `Peer` | `peer` | `node_identity` |
 | `ReputationProof` (`pow_nonce`, signature), `FaultEvidence` | `reputation` | `offchain_proof`, `fault_proofs` |
 | `TunnelRequest` (port, receipts policy) | `tunnel` | `rpc_tunnel` |
+| Domain and tree of protocols of a network request (`node_domains.json`, `node_slot_trees.json`) | `network` | `network_domain`, packer `parseApi` / `_parsed_networks`, `networks._slot_exposes` |
 | Service id type (SHA3-256) | `gateway::SHA3_256_TYPE` | `hashing` |
 
 To make the vectors again, after a change of nodo:
@@ -128,7 +129,7 @@ To make the vectors again, after a change of nodo:
 texts, prefixes and digests that a node used to sign are gone.
 
 - `peer`: `verify(&Signed) -> Result<(String, Peer), PeerFault>` (the signer is the `peer_id`);
-  `sign_with_seed(&Peer, seed) -> Signed`. Removed `canonical_peer`, `canonical_contract`,
+  `sign_with_seed(&Peer, seed) -> Result<Signed, String>`. Removed `canonical_peer`, `canonical_contract`,
   `content_digest`, `signed_text`. `PeerFault`: `BadSignature`, `NonCanonicalKey` and
   `UnknownScheme` removed, `NotAPeer` added. An unsigned `Peer` is refused.
 - `Gateway::verified_peer_info` gives `(String, Peer)`; `estimated_cost` gives a `Signed`;
@@ -136,7 +137,7 @@ texts, prefixes and digests that a node used to sign are gone.
   `Vec<Quantity>` and gives `InstanceState`; `chat(client_id, body, conversation_id: u64,
   topic: Option<&str>)`.
 - `offer`: `check`, `committed_until` (now `u64`) and `with_offer` take the `Signed`; `check`
-  gives the `EstimatedCost`; `seal_with_seed(&EstimatedCost, u64, seed) -> (String, Signed)`;
+  gives the `EstimatedCost`; `seal_with_seed(&EstimatedCost, u64, seed) -> Result<(String, Signed), String>`;
   `CheckedOffer.offer` is a `Signed`; `OfferFault::Expired { valid_until }` is now `u64`.
   Removed `PREFIX`, `canonical_offer`, `offer_digest`, `signed_text`, `signature_verifies`,
   `scarcity_of` (see `verify`, `content`, `launch_scarcity`, `launch_load`).
@@ -147,16 +148,18 @@ texts, prefixes and digests that a node used to sign are gone.
   `sign_with_seed` (see `signing::seal`). `StreamSummary.slot` is now `port: u32`;
   `tunnel::StreamReceipt.receipt` is a `Signed`.
 - `reputation`: `verify(&Signed) -> Option<(String, ReputationProof)>`, `pow_bits(&Signed)`,
-  `zero_bits(&[u8])`, `sign_with_seed(&ReputationProof, bits, seed) -> Signed`. Removed
+  `zero_bits(&[u8])`, `sign_with_seed(&ReputationProof, bits, seed) -> Result<Signed, String>`. Removed
   `PREFIX`, `pow_base`, `proof_digest`, `signed_text`, `mine`.
 - `statement`: `signature_verifies(&Signed, ..)`, `verify(.., &Signed, ..)`,
-  `sign_with_seed(&BalanceStatement, seed) -> (String, Signed)`, `peer_rate(peer, formal)`;
+  `sign_with_seed(&BalanceStatement, seed) -> Result<(String, Signed), String>`, `peer_rate(peer, formal)`;
   `Movement.ts` is `u64`; `VerifiedStatement` has `signed`. Removed `SIGNATURE_PREFIX`,
   `statement_digest`, `signed_text`.
 - `tunnel`: `handshake` gives a `TunnelRequest` (`port`, `policies`), `request_buffers` takes
   it. `network::Slot.internal_port` is `u32`.
 - `network::request(tag: &str, pairs, protocols)` (was `tags: &[&str], prose: &str, ..`): one
   tag of `service.json`, and the domain is the one that nodo builds (`network::domain`, new).
+  Its `protocol` starts at the `tcp` transport (with the formal of nodo) and the protocols are
+  above it (they were the roots); `tcp`, `udp` or `tor-onion-v3` in `protocols` is an error.
 - `observe`: `observe_parts` removed (`observe_request`; observe and chat are plain gRPC).
 - `VerifierError::NoIdentity` removed.
 - `celaut-proto`: the fields of the generated messages follow `celaut.proto` 6e9f198d. Moved:
@@ -172,18 +175,19 @@ texts, prefixes and digests that a node used to sign are gone.
   `Client.{peer_id, signature}`, `Device.attach`, `EstimatedCost.on_close`,
   `RecursionGuard.remaining_hops`, `TokenMessage.slot`. New: the constants `CELAUT_PROTO`,
   `BUFFER_PROTO`, `CHAT_PROTO`, `OBSERVE_PROTO`.
-- `celaut` (CLI): `resolve` takes one `--tag` and refuses `--prose`, and its `tags` are the
+- `celaut` (CLI): `resolve` takes one `--tag` and refuses `--prose`, its `--protocol` are the
+  protocols above `tcp` (see `network::request`), and its `tags` are the
   tags of the kind of the domain; `chat --conversation` is a number (0 or none opens one;
   new `--topic`); `metrics` gives `hibernated` instead of `suspended`; the `hex` of the offer
   of `cost`, and `acquire --offer`, are a `Signed` `EstimatedCost`.
+- New: `signing` (`open`, `open_content`, `seal(seed, type_name, content)`,
+  `body_with_seed(seed, type_name, content)`, `decode_exact` with `ExactFault::{NotParsed,
+  NotCanonical}`), `schema`, `descriptors`, `receipt::{read, type_of, ReceiptType, Receipt}`.
 
 This list is the only one (the repository has no CHANGELOG). It was made by comparing the
 public items of the rustdoc JSON of `service-library` and `celaut-proto` at 96a0e85 and at
 this commit (`RUSTC_BOOTSTRAP=1 cargo rustdoc -p <crate> --lib -- -Z unstable-options
 --output-format json`), and the usage text of `celaut`.
-- New: `signing` (`open`, `open_content`, `seal(seed, type_name, content)`,
-  `body_with_seed(seed, type_name, content)`, `decode_exact` with `ExactFault::{NotParsed,
-  NotCanonical}`), `schema`, `descriptors`, `receipt::{read, type_of, ReceiptType, Receipt}`.
 
 ## Not done yet
 
