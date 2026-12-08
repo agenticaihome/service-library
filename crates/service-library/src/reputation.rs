@@ -46,7 +46,7 @@ pub fn evidence_digest(e: &FaultEvidence) -> String {
 /// A `FaultEvidence` from its bytes (the `content` of a fault report) and its digest
 /// ([`evidence_digest`], `fault_proofs.digest`). nodo digests the encoding of the evidence
 /// that it parsed, with the fields that it does not know; prost drops them, so an evidence
-/// with such a field is refused ([`signing::ExactFault::UnknownFields`]), not digested
+/// with such a field is refused ([`signing::ExactFault::NotCanonical`]), not digested
 /// differently.
 pub fn read_evidence(bytes: &[u8]) -> Result<(FaultEvidence, String), signing::ExactFault> {
     let evidence = signing::decode_exact::<FaultEvidence>(bytes)?;
@@ -139,7 +139,7 @@ mod tests {
         bytes.extend([0x10, 0x01]);
         assert_eq!(
             read_evidence(&bytes),
-            Err(signing::ExactFault::UnknownFields)
+            Err(signing::ExactFault::NotCanonical)
         );
         // Field 4 (bytes) of a `Signed` inside it.
         let mut signed = evidence().evidence[0].encode_to_vec();
@@ -154,7 +154,7 @@ mod tests {
         bytes.extend(signed);
         assert_eq!(
             read_evidence(&bytes),
-            Err(signing::ExactFault::UnknownFields)
+            Err(signing::ExactFault::NotCanonical)
         );
         assert_eq!(read_evidence(b"\xff"), Err(signing::ExactFault::NotParsed));
     }

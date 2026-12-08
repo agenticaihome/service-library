@@ -148,13 +148,14 @@ pub enum ExactFault {
     /// The bytes do not parse as the message.
     #[error("the bytes do not parse as the message")]
     NotParsed,
-    /// The bytes are not the encoding of the message that this library reads from them: they
-    /// hold fields that it does not know (or an encoding that is not the canonical one).
+    /// The bytes are not the canonical encoding of the message that this library reads from
+    /// them: they hold fields that it does not know, or the fields are in another layout (an
+    /// order, a repeated field or a length that the canonical encoding does not write).
     #[error(
-        "the message holds fields that this library does not know (or is not in its \
-         canonical encoding): its hash cannot be computed as the node computes it"
+        "the bytes are not the canonical encoding of the message (fields that this library \
+         does not know, or another layout): its hash cannot be computed as the node computes it"
     )]
-    UnknownFields,
+    NotCanonical,
 }
 
 /// `M` from `bytes`, for a message whose hash is the hash of its canonical encoding.
@@ -169,7 +170,7 @@ pub enum ExactFault {
 pub fn decode_exact<M: Message + Default>(bytes: &[u8]) -> Result<M, ExactFault> {
     let message = M::decode(bytes).map_err(|_| ExactFault::NotParsed)?;
     if message.encoded_len() != bytes.len() || message.encode_to_vec() != bytes {
-        return Err(ExactFault::UnknownFields);
+        return Err(ExactFault::NotCanonical);
     }
     Ok(message)
 }

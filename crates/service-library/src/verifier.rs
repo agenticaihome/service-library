@@ -37,8 +37,8 @@
 //! can delete old movements (its retention, [`InstanceReport::gap`]). The identity of the
 //! node is the `peer_id` that the service pinned ([`crate::gateway::Gateway::with_peer_id`]);
 //! without it the verifier takes the signer of the signed `Peer` that the node gives about
-//! itself ([`crate::peer::verify`]; an unsigned `Peer` is refused), which proves that the statements are consistent with that key and nothing more
-//! ([`Verifier::identity_pinned`]).
+//! itself ([`crate::peer::verify`]; an unsigned `Peer` is refused), which proves that the
+//! statements are consistent with that key and nothing more ([`Verifier::identity_pinned`]).
 
 use std::collections::HashMap;
 
