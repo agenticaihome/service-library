@@ -59,6 +59,11 @@ const CELAUT_INSTANCES: &[u8] =
     include_bytes!("../contract/descriptors/networks/celaut-instances.descriptor");
 const PROOF_OF_WORK: &[u8] =
     include_bytes!("../contract/descriptors/networks/proof-of-work.descriptor");
+/// The root of the tree of a network or of a slot (nodo `transport_stack.transport_descriptor`).
+const TCP: &[u8] = include_bytes!("../contract/descriptors/protocols/address/tcp.descriptor");
+/// The tags of the transports of nodo (`transport_stack._layer_rel`): a root, not a protocol
+/// above it.
+const TRANSPORTS: [&str; 3] = ["tcp", "udp", "tor-onion-v3"];
 
 /// The chains of a `pow:<chain>` tag, the concept that gives the rules of each one
 /// (`network_domain._POW_RULES`) and the first block of its main chain
@@ -174,19 +179,39 @@ pub fn domain(tag: &str, pairs: &[(&str, &str)]) -> Result<Policy, Error> {
 
 /// A `Service.Network` for [`crate::gateway::Gateway::resolve_network`]: the [`domain`] of
 /// `tag` and `pairs`, and `protocols`, the tags of the protocols that the peers must speak,
-/// one layer each, each above the one before it. The node grants it only if the formal of
-/// its domain is the one of a network that the service declared and every key that the
-/// declaration fixed is kept; variables are filled and keys may be added.
+/// bottom to top. As the packer of nodo builds a network of `service.json`, the tree starts
+/// at the `tcp` transport (its descriptor, with its formal) and the protocols are one path
+/// above it, each with its tags only (`transport_stack.layers_of_stack([transport_descriptor
+/// ("tcp"), *stack])`); no protocol gives no tree. The node answers with the members whose
+/// slot has that tree (`layer_subset`): a slot on `udp` or on onion is not one. A transport
+/// tag (`tcp`, `udp`, `tor-onion-v3`) in `protocols` is refused: the root is always `tcp`.
+/// The node grants the request only if the formal of its domain is the one of a network that
+/// the service declared and every key that the declaration fixed is kept; variables are
+/// filled and keys may be added.
 pub fn request(tag: &str, pairs: &[(&str, &str)], protocols: &[&str]) -> Result<Network, Error> {
-    let protocol = protocols.iter().rev().fold(Vec::new(), |above, p| {
+    if let Some(t) = protocols.iter().find(|p| TRANSPORTS.contains(p)) {
+        return Err(Error::Protocol(format!(
+            "{t:?} is a transport, not a protocol: the tree of a request starts at tcp, as \
+             nodo builds it; give the protocols above it"
+        )));
+    }
+    let protocol = if protocols.is_empty() {
+        Vec::new()
+    } else {
+        let above = protocols.iter().rev().fold(Vec::new(), |above, p| {
+            vec![Layer {
+                protocol: Some(Descriptor {
+                    tags: vec![p.to_string()],
+                    ..Default::default()
+                }),
+                above,
+            }]
+        });
         vec![Layer {
-            protocol: Some(Descriptor {
-                tags: vec![p.to_string()],
-                ..Default::default()
-            }),
+            protocol: Some(kind(TCP)),
             above,
         }]
-    });
+    };
     Ok(Network {
         domain: Some(domain(tag, pairs)?),
         protocol,
@@ -362,10 +387,16 @@ mod tests {
         assert_eq!(descriptor, kind(CELAUT_INSTANCES));
         assert!(!descriptor.formal.is_empty() && descriptor.prose.is_empty());
         assert_eq!(domain.value, b"a=1\nname=postgres:x");
+        let root = &n.protocol[0];
+        assert_eq!(root.protocol, Some(kind(TCP)));
+        assert_eq!(root.protocol.as_ref().unwrap().tags, ["tcp"]);
         assert_eq!(
-            n.protocol[0].protocol.as_ref().unwrap().tags,
+            root.above[0].protocol.as_ref().unwrap().tags,
             ["postgresql"]
         );
+        assert!(root.above[0].above.is_empty());
+        assert!(request("x", &[], &[]).unwrap().protocol.is_empty());
+        assert!(request("x", &[], &["tcp", "postgresql"]).is_err());
     }
 
     #[test]
