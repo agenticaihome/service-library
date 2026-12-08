@@ -9,14 +9,14 @@ The library of a Celaut service, in Rust. It is the rewrite of
 
 | Part | What it does |
 |---|---|
-| `crates/celaut-proto` | The protobuf types of the gateway (`celaut.proto`, `buffer.proto`), copied from nodo. `protos/SOURCE` has the commit. |
+| `crates/celaut-proto` | The protobuf types of the gateway (`celaut.proto`, `buffer.proto`) and of the extensions `celaut.chat` and `celaut.observe` (`extensions/chat.proto`, `extensions/observe.proto`), copied from nodo `dev` c2a61f6f (`celaut.proto` sha256 `6e9f198d…`). `protos/SOURCE` has the commit and the hash of each file. |
 | `service-library::config` | Reads the `ConfigurationFile` of `/__config__`: the gateway address and the memory limit. |
 | `service-library::gateway` | The calls of a service: `StartService` (by hash), `StopService` (with retries), `ModifyDeposit`, `GetMetrics`, `GetServiceEstimatedCost`. A service sends no `Client`. |
 | `service-library::gateway` (more) | `ModifyServiceSystemResources` (`modify_resources`) and `ServiceTunnel` (`tunnel`: one request and one answer). |
 | `service-library::network`, `Gateway::resolve_network` | `ResolveNetwork`: the members of a `Service.Network`, with every port and the protocols it declares for each. The call is a grant: the node opens the returned addresses in the firewall of the service. Tested against an in-process node. |
 | `service-library::notice` | The notice that the node writes to the service before it stops or hibernates it (nodo#645): `watch_device` reads `/dev/hvc0` once and gives `Notice { verb, deadline }`, `shutdown_on_notice` stops the idle instances of the pool within the time of the notice. A service that does not read the device makes the node wait all its time at each stop. `celaut notice` is the command. Tested on a real pty. |
-| `service-library::observe`, `Gateway::chat` | `Observe` as a stream of events, and `Chat` to the operator of a node. Tested against an in-process node. |
-| `service-library::tunnel` | A streaming `ServiceTunnel` with the check of the signed checkpoints of the node, ported from chatui and tested against an in-process node that lies. |
+| `service-library::observe`, `Gateway::chat` | `celaut.observe.Observe/Observe` as a stream of events, and `celaut.chat.Chat/Send` to the operator of a node (`conversation_id` is a `u64`, 0 opens a conversation with an optional `topic`). Both are extensions of the node: plain gRPC services, with no bee-rpc; a node that does not serve one answers `UNIMPLEMENTED`. Tested against an in-process node. |
+| `service-library::tunnel` | A streaming `ServiceTunnel` (`TunnelRequest{token, port, policies}`; the receipts setting is a policy, written as nodo writes it) with the check of the signed checkpoints of the node, ported from chatui and tested against an in-process node that lies. |
 | `service-library::instance`, `manager` | The pool of dependencies: reuse, idle stop, zombies, `shutdown`; `add_service` by hash and `add_package` from a `.bee` file (checked block by block); `add_directory_package` from `__services__/<hash>` and `__metadata__/<hash>` directories (read with `bee_rpc::store`); per-dependency options; start retries; `Lease::call` records how a call went; LIFO reuse; `tcp_is_alive`; optional check of the start receipt. |
 | `service-library::resources` | `ResourceManager`: a memory pool that asks the node for more (`ModifyServiceSystemResources`) when a lock does not fit and shrinks when it is freed; `lock`, `lock_for`, `try_lock`, `stats`. |
 | `service-library::packer` | A client of the packer service ([`celaut-packer-service`](https://github.com/bee-rpc-protocol/celaut-packer-service)): `health`, `pack` (a zip in, a `.bee` out, the id checked), `has_dependency` and `upload_dependency`. Plain HTTP over TCP, no HTTP crate. Tested against an in-process server. `celaut pack` is the command. |
@@ -24,9 +24,9 @@ The library of a Celaut service, in Rust. It is the rewrite of
 | `service-library::package` | Reads a `.bee` file (`nodo export` or `GetService` layout), says its service id, and gives its Buffers for `StartService`. |
 | `service-library::relay`, `skips`, `counter` | Sends a service to the node with an early answer: a node that has it stops the transfer, and a node that holds some blocks makes the library skip them. Ported from chatui with its tests against an in-process node. |
 | `service-library::statement`, `verifier` | The signed balance statements of nodo (nodo#631), the vectors of the digest come from nodo: `Gateway::balance_statement` reads the account of an instance or of a descendant, within a budget, and `statement::verify` checks the signature, the hash chain, the head and the balance. `Verifier` is the optional verifier: it reads the instances of the service and their children and grandchildren and reports a stop that the service did not ask for, MU kept, a refund that is not in the ledger, a refused or bad statement. A read costs MU, so it has a budget. `DependencyManager::verify` and `spawn_verifier` run it over the pool. `celaut verify` is the command. |
-| `service-library::receipt` | The check of execution receipts (`check_start` for the start receipt), with the digest in the order of the fields of `celaut.proto`, and the names of an execution (`execution_name`, `execution_name_by_ref`). |
-| `service-library::offer`, `Gateway::checked_offer` | The signed price offer of a node (`EstimatedCost` with `valid_until`, `launch_scarcity` and `signature`, nodo#657): `offer_digest`, `signature_verifies`, `check` (signature, time and load, as the node checks them) and `with_offer` (`Configuration.offer`). `celaut cost` shows it and `celaut acquire --use-offer` / `--offer` sends it back so the node keeps its price. |
-| `service-library::peer`, `reputation`, `signing` | The digests and signatures of nodo that a service can meet: the signed `Peer` of `GetPeerInfo` (`peer::verify`, `Gateway::verified_peer_info`; `Verifier::connect` refuses a signature that fails) and the off-chain `ReputationProof` (`reputation::verify`, `pow_bits`, `evidence_digest`). |
+| `service-library::receipt` | The check of execution receipts, each a `Signed`: `read` gives the receipt by the type that its context names (`StartReceipt`, `TunnelCheckpoint` or `ObserveCheckpoint`, see `type_of`), `verify`, `problems`, `check_sequence` and `check_start` (the start receipt); and the names of an execution (`execution_name`, `execution_name_by_ref`). |
+| `service-library::offer`, `Gateway::checked_offer` | The signed price offer of a node (a `Signed` `EstimatedCost` with `valid_until` and the promise `launch-load`, nodo#657): `verify`, `content`, `check` (signature, time and launch load, as the node checks them) and `with_offer` (`Configuration.offer`). `launch_scarcity` reads the load of each resource in ASCII digits only: stricter than nodo (which also reads other Unicode digits), so at worst an offer is not used. `celaut cost` shows it and `celaut acquire --use-offer` / `--offer` sends it back so the node keeps its price. |
+| `service-library::peer`, `reputation`, `signing`, `schema` | The signed messages of nodo that a service can meet: the signed `Peer` of `GetPeerInfo` (`peer::verify`, `Gateway::verified_peer_info`; only the `Signed` form, an unsigned `Peer` is refused, and `Verifier::connect` refuses a signature that fails), the off-chain `ReputationProof` and the `FaultEvidence` (`reputation::verify`, `pow_bits`, `read_evidence`). `signing::open` / `open_content` open a `Signed` only if it verifies and its context is the schema of the type (`schema::is_schema_of`). |
 | `crates/celaut-cli` | `celaut`: the library as a command, for a service in any language (see below). |
 | `SKILL.md` | What an AI agent that runs as a service has to know, and what it can leave out. It includes how to pack a service with the packer service (there is no `Pack` call in the gateway). |
 
@@ -86,23 +86,33 @@ way: `with_benchmark_type_id`, `with_coverage_type_id`, `with_result_type_id`; t
 `--benchmark-type-id`, `--coverage-type-id`, `--result-type-id`. An id that is not empty must
 have 64 hex characters. If it does not, you get an error (`Error::Config`, exit code 1).
 
-## The digests and signatures are checked against nodo
+## The signed messages are checked against nodo
 
-Every text that a node signs is built field by field (never from the protobuf bytes), so the
-library must write the same text as nodo. `crates/service-library/tests/data/gen_node_vectors.py`
-runs the real functions of nodo (`/path/to/nodo/venv/bin/python`, from the nodo directory) with
-the fixed key `000102..1f` and writes `node_vectors.json` and `node_receipts.json`: each message
-as protobuf bytes, with its digest, signed text and signature. `tests/node_vectors.rs` decodes
-the bytes with the prost types and computes every digest again, and verifies the signatures that
-Python made. A change of a field number or of the order of a text fails there.
+Every message that a node signs is a `Signed`: a `Body` (its `context`, the signature
+`scheme`, the `signer` and the `content` bytes) and an Ed25519 signature over the exact bytes
+of the body. A reader takes a content only if the signature verifies with the key of the body,
+the scheme is the ed25519 file of nodo, and the `context` is the schema of the type that it
+needs, compared by the exact bytes of the formal (`schema::is_schema_of`, nodo
+`src/identity/schemas.py`). The schema is built from the bytes of the vendored protos and of
+the documents of the language (`crates/service-library/contract/`), as nodo builds it. A
+message whose hash covers its encoding is read with `signing::decode_exact`: unknown fields
+and a second encoding of the same message are refused (`ExactFault`).
+
+`crates/service-library/tests/data/gen_node_vectors.py` runs the real functions of nodo
+(`/path/to/nodo/venv/bin/python`, from the nodo directory) with the fixed key `000102..1f` and
+writes `node_vectors.json` and `node_receipts.json`: each `Signed` as protobuf bytes, with its
+digests. `tests/node_vectors.rs` opens them with the library and verifies the signatures that
+Python made. A change of a field number, of a schema or of a formal fails there.
 
 | What | In the library | In nodo |
 |---|---|---|
-| Balance statement (digest, signature, movement hash, `account_ref`, `instance_ref`, genesis) | `statement` | `statement_signature`, `ledger` |
-| Execution receipt (digest, signature, `execution_name`, envs digest, hash chains) | `receipt` | `execution_receipt` |
-| Price offer (`EstimatedCost`) | `offer` | `signed_offer` |
-| `Peer` (content digest and signature) | `peer` | `node_identity` |
-| `ReputationProof` (base, `pow_nonce`, signature), `FaultEvidence` digest, `ledger_proofs` pointers | `reputation`, `peer::canonical_contract` | `offchain_proof`, `fault_proofs` |
+| `Signed`, schema of a content | `signing`, `schema` | `identity/signed`, `identity/schemas` |
+| Balance statement (signature, movement hash, `account_ref`, `instance_ref`, genesis) | `statement` | `statement_signature`, `ledger` |
+| Execution receipts (`StartReceipt`, `TunnelCheckpoint`, `ObserveCheckpoint`; envs digest, hash chains) | `receipt` | `execution_receipt` |
+| Price offer (`EstimatedCost`, launch load) | `offer` | `signed_offer`, `terms` |
+| `Peer` | `peer` | `node_identity` |
+| `ReputationProof` (`pow_nonce`, signature), `FaultEvidence` | `reputation` | `offchain_proof`, `fault_proofs` |
+| `TunnelRequest` (port, receipts policy) | `tunnel` | `rpc_tunnel` |
 | Service id type (SHA3-256) | `gateway::SHA3_256_TYPE` | `hashing` |
 
 To make the vectors again, after a change of nodo:
@@ -110,6 +120,46 @@ To make the vectors again, after a change of nodo:
     cd /path/to/nodo && PYTHONDONTWRITEBYTECODE=1 venv/bin/python \
         /path/to/service-library/crates/service-library/tests/data/gen_node_vectors.py \
         /path/to/service-library/crates/service-library/tests/data
+
+## Breaking changes in 0.11.0
+
+0.11.0 follows nodo `dev` c2a61f6f (`celaut.proto` sha256 `6e9f198d…`). The generated types of
+`celaut-proto` follow that file; every message that a node signs is now a `Signed`, and the
+texts, prefixes and digests that a node used to sign are gone.
+
+- `peer`: `verify(&Signed) -> Result<(String, Peer), PeerFault>` (the signer is the `peer_id`);
+  `sign_with_seed(&Peer, seed) -> Signed`. Removed `canonical_peer`, `canonical_contract`,
+  `content_digest`, `signed_text`. `PeerFault`: `BadSignature`, `NonCanonicalKey` and
+  `UnknownScheme` removed, `NotAPeer` added. An unsigned `Peer` is refused.
+- `Gateway::verified_peer_info` gives `(String, Peer)`; `estimated_cost` gives a `Signed`;
+  `metrics` gives `InstanceState`; `modify_deposit` gives `Ack`; `modify_resources` takes
+  `Vec<Quantity>` and gives `InstanceState`; `chat(client_id, body, conversation_id: u64,
+  topic: Option<&str>)`.
+- `offer`: `check`, `committed_until` (now `u64`) and `with_offer` take the `Signed`; `check`
+  gives the `EstimatedCost`; `seal_with_seed(&EstimatedCost, u64, seed) -> (String, Signed)`;
+  `CheckedOffer.offer` is a `Signed`. Removed `PREFIX`, `canonical_offer`, `offer_digest`,
+  `signed_text`, `signature_verifies`, `scarcity_of` (see `verify`, `content`,
+  `launch_scarcity`, `launch_load`).
+- `receipt`: receipts are `Signed` and their type comes from the context: `verify`,
+  `receipt_digest`, `check_sequence`, `check_start(&Signed, envs_salt, ..)`,
+  `envs_match(&Signed, envs, salt, origins)`, `problems(.., instance_ref)`. Removed `PREFIX`,
+  `ED25519_FORMAL`, `canonical_receipt`, `canonical_scheme`, `receipt_scheme`, `signed_bytes`,
+  `sign_with_seed` (see `signing::seal`). `StreamSummary.slot` is now `port: u32`;
+  `tunnel::StreamReceipt.receipt` is a `Signed`.
+- `reputation`: `verify(&Signed) -> Option<(String, ReputationProof)>`, `pow_bits(&Signed)`,
+  `zero_bits(&[u8])`, `sign_with_seed(&ReputationProof, bits, seed) -> Signed`. Removed
+  `PREFIX`, `pow_base`, `proof_digest`, `signed_text`, `mine`.
+- `statement`: `signature_verifies(&Signed, ..)`, `verify(.., &Signed, ..)`,
+  `sign_with_seed(&BalanceStatement, seed) -> (String, Signed)`, `peer_rate(peer, formal)`;
+  `Movement.ts` is `u64`; `VerifiedStatement` has `signed`. Removed `SIGNATURE_PREFIX`,
+  `statement_digest`, `signed_text`.
+- `tunnel`: `handshake` gives a `TunnelRequest` (`port`, `policies`), `request_buffers` takes
+  it. `network::Slot.internal_port` is `u32`.
+- `observe`: `observe_parts` removed (`observe_request`; observe and chat are plain gRPC).
+- `VerifierError::NoIdentity` removed.
+- New: `signing` (`open`, `open_content`, `seal(seed, type_name, content)`,
+  `body_with_seed(seed, type_name, content)`, `decode_exact` with `ExactFault::{NotParsed,
+  NotCanonical}`), `schema`, `descriptors`, `receipt::{read, type_of, ReceiptType, Receipt}`.
 
 ## Not done yet
 
