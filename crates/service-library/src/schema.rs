@@ -301,7 +301,10 @@ mod tests {
     #[test]
     fn the_schemas_of_the_extensions_are_the_ones_of_nodo() {
         let sha256 = |t: &str| {
-            hex::encode(ring::digest::digest(&ring::digest::SHA256, &formal(t).unwrap()))
+            hex::encode(ring::digest::digest(
+                &ring::digest::SHA256,
+                &formal(t).unwrap(),
+            ))
         };
         assert_eq!(
             sha256("celaut.observe.ObserveCheckpoint"),

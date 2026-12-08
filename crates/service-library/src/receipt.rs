@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use blake2::digest::consts::U32;
 use blake2::{Blake2b, Digest};
+use celaut_proto::celaut::observe::ObserveCheckpoint;
 use celaut_proto::celaut::{BytesKeyValue, Hash, Signed, StartReceipt, TunnelCheckpoint};
 
 use crate::schema::Schema;
@@ -35,10 +36,19 @@ pub const KIND_CLOSE: &str = "close";
 
 /// The plane of a checkpoint of a tunnel.
 pub const PLANE_TUNNEL: &str = "tunnel";
+/// The plane of a checkpoint of an `Observe` stream.
+pub const PLANE_OBSERVE: &str = "observe";
 
 /// All the billed bytes of one tunnel, and nothing else of the instance. A
 /// `TunnelCheckpoint` has no coverage field: a tunnel always covers this.
 pub const COVERAGE_CLIENT_TUNNEL: &str = "client-tunnel";
+/// An `Observe` stream that sees each packet of the instance (`capture_mode` `pcap`).
+pub const COVERAGE_TAP: &str = "instance-tap";
+/// An `Observe` stream that sees only the counters of the instance.
+pub const COVERAGE_COUNTERS: &str = "counters-only";
+/// The coverages of a checkpoint of an `Observe` stream
+/// (`execution_receipt.PLANE_COVERAGES[PLANE_OBSERVE]`).
+pub const OBSERVE_COVERAGES: [&str; 2] = [COVERAGE_TAP, COVERAGE_COUNTERS];
 
 /// The chain of the messages into the instance (from the caller to the service).
 pub const DIRECTION_IN: &str = "in";
@@ -260,7 +270,7 @@ pub fn receipt_digest(receipt: &Signed) -> String {
     blake2b_256_hex(&receipt.body)
 }
 
-/// The two messages that a receipt of this library can hold. The `context` of the body names
+/// The three messages that a receipt can hold. The `context` of the body names
 /// the type ([`type_of`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceiptType {
@@ -268,25 +278,32 @@ pub enum ReceiptType {
     Start,
     /// `celaut.TunnelCheckpoint`: index 2 of `ServiceTunnel`.
     Tunnel,
+    /// `celaut.observe.ObserveCheckpoint`: an event of kind `receipt` of an `Observe` stream.
+    Observe,
 }
 
 impl ReceiptType {
-    /// The full name of the type of the content (`execution_receipt.START_TYPE`, `TUNNEL_TYPE`).
+    /// The full name of the type of the content (`execution_receipt.START_TYPE`,
+    /// `TUNNEL_TYPE`, `OBSERVE_TYPE`).
     pub fn type_name(self) -> &'static str {
         match self {
             ReceiptType::Start => StartReceipt::TYPE,
             ReceiptType::Tunnel => TunnelCheckpoint::TYPE,
+            ReceiptType::Observe => ObserveCheckpoint::TYPE,
         }
     }
 }
 
 /// The type of a receipt whose body is `body`: the one whose schema is its `context`
-/// (`execution_receipt._type_of`). `None` for another context. `celaut.observe.ObserveCheckpoint`
-/// is not here: the extension is not in this crate, so this library reads no such receipt.
+/// (`execution_receipt._type_of`). `None` for another context.
 fn type_of_body(body: &celaut_proto::celaut::signed::Body) -> Option<ReceiptType> {
-    [ReceiptType::Start, ReceiptType::Tunnel]
-        .into_iter()
-        .find(|t| crate::schema::is_schema_of(body.context.as_ref(), t.type_name()))
+    [
+        ReceiptType::Start,
+        ReceiptType::Tunnel,
+        ReceiptType::Observe,
+    ]
+    .into_iter()
+    .find(|t| crate::schema::is_schema_of(body.context.as_ref(), t.type_name()))
 }
 
 /// The type of `receipt`, by the `context` of its body, with no check of the signature
@@ -321,11 +338,18 @@ pub struct Receipt {
     pub out_bytes: u64,
     pub out_head: String,
     pub mu_charged: i128,
-    pub coverage: &'static str,
+    /// [`COVERAGE_CLIENT_TUNNEL`] for a tunnel; the field of an `ObserveCheckpoint`.
+    pub coverage: String,
+    /// Empty but for an `ObserveCheckpoint`.
+    pub capture_mode: String,
+    /// Empty but for an `ObserveCheckpoint`.
+    pub degraded_reason: String,
     /// The content of a start receipt.
     pub start: Option<StartReceipt>,
-    /// The content of a checkpoint.
+    /// The content of a checkpoint of a tunnel.
     pub checkpoint: Option<TunnelCheckpoint>,
+    /// The content of a checkpoint of an `Observe` stream.
+    pub observe: Option<ObserveCheckpoint>,
 }
 
 /// The integer of an `Amount.n` of a receipt by the one rule of nodo (`integer_text`,
@@ -365,9 +389,17 @@ pub fn read(receipt: &Signed) -> Option<Receipt> {
         out_bytes: 0,
         out_head: String::new(),
         mu_charged: 0,
-        coverage: "",
+        coverage: String::new(),
+        capture_mode: String::new(),
+        degraded_reason: String::new(),
         start: None,
         checkpoint: None,
+        observe: None,
+    };
+    let chain = |e: &Option<celaut_proto::celaut::EventChain>| {
+        e.as_ref()
+            .map(|e| (e.events, e.bytes, hash_hex(&e.head)))
+            .unwrap_or_default()
     };
     match kind {
         ReceiptType::Start => {
@@ -381,11 +413,6 @@ pub fn read(receipt: &Signed) -> Option<Receipt> {
         }
         ReceiptType::Tunnel => {
             let c = TunnelCheckpoint::decode(body.content.as_slice()).ok()?;
-            let chain = |e: &Option<celaut_proto::celaut::EventChain>| {
-                e.as_ref()
-                    .map(|e| (e.events, e.bytes, hash_hex(&e.head)))
-                    .unwrap_or_default()
-            };
             let (in_events, in_bytes, in_head) = chain(&c.into_instance);
             let (out_events, out_bytes, out_head) = chain(&c.from_instance);
             Some(Receipt {
@@ -403,8 +430,32 @@ pub fn read(receipt: &Signed) -> Option<Receipt> {
                 out_bytes,
                 out_head,
                 mu_charged: int_of(c.mu_charged.as_ref().map_or("", |a| a.n.as_str())),
-                coverage: COVERAGE_CLIENT_TUNNEL,
+                coverage: COVERAGE_CLIENT_TUNNEL.to_string(),
                 checkpoint: Some(c),
+                ..empty
+            })
+        }
+        ReceiptType::Observe => {
+            let c = ObserveCheckpoint::decode(body.content.as_slice()).ok()?;
+            let (in_events, in_bytes, in_head) = chain(&c.into_instance);
+            let (out_events, out_bytes, out_head) = chain(&c.from_instance);
+            Some(Receipt {
+                kind: if c.close { KIND_CLOSE } else { KIND_CHECKPOINT },
+                plane: PLANE_OBSERVE,
+                execution_name: hash_hex(&c.execution_name),
+                ts: c.ts,
+                session: hex::encode(&c.session),
+                seq: c.seq,
+                in_events,
+                in_bytes,
+                in_head,
+                out_events,
+                out_bytes,
+                out_head,
+                coverage: c.coverage.clone(),
+                capture_mode: c.capture_mode.clone(),
+                degraded_reason: c.degraded_reason.clone(),
+                observe: Some(c),
                 ..empty
             })
         }
@@ -433,10 +484,7 @@ fn shape(r: &Receipt) -> Vec<String> {
         }
         return found;
     }
-    let Some(c) = &r.checkpoint else {
-        return found;
-    };
-    if c.session.len() != SESSION_BYTES {
+    if r.session.len() != 2 * SESSION_BYTES {
         found.push(format!("session is not {SESSION_BYTES} bytes"));
     }
     if r.seq < 1 {
@@ -445,13 +493,58 @@ fn shape(r: &Receipt) -> Vec<String> {
     if r.in_head.is_empty() || r.out_head.is_empty() {
         found.push("a checkpoint needs the head of each chain, as Blake2b-256 hashes".to_string());
     }
-    if r.port == 0 {
-        found.push("a tunnel checkpoint needs its port".to_string());
-    }
-    if c.mu_charged.as_ref().is_none_or(|a| a.n.is_empty()) || r.mu_charged < 0 {
-        found.push("mu_charged is not a decimal amount of 0 or more".to_string());
+    if let Some(c) = &r.checkpoint {
+        if r.port == 0 {
+            found.push("a tunnel checkpoint needs its port".to_string());
+        }
+        if c.mu_charged.as_ref().is_none_or(|a| a.n.is_empty()) || r.mu_charged < 0 {
+            found.push("mu_charged is not a decimal amount of 0 or more".to_string());
+        }
+    } else {
+        if !OBSERVE_COVERAGES.contains(&r.coverage.as_str()) {
+            found.push(format!(
+                "coverage {} is not one of {}",
+                py_repr(&r.coverage),
+                OBSERVE_COVERAGES.join(", ")
+            ));
+        }
+        if r.capture_mode.is_empty() {
+            found.push("an observe checkpoint needs capture_mode".to_string());
+        } else if r.coverage == COVERAGE_TAP && r.capture_mode != "pcap" {
+            found.push(format!("coverage {COVERAGE_TAP} needs capture_mode pcap"));
+        }
     }
     found
+}
+
+/// `repr(text)` of Python for a text of a message (`{x!r}` in `execution_receipt._shape`):
+/// single quotes unless the text has one and no double quote; `\\`, the quote, `\n`, `\r`,
+/// `\t` and the other control characters (below 0x20, and 0x7f to 0x9f) as `\x..`.
+fn py_repr(text: &str) -> String {
+    let quote = if text.contains('\'') && !text.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::from(quote);
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if (c as u32) < 0x20 || (0x7f..0xa0).contains(&(c as u32)) => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
 }
 
 /// Why `receipt` is not a valid receipt; empty when it is
@@ -468,7 +561,9 @@ pub fn problems(
     instance_ref: Option<&str>,
 ) -> Vec<String> {
     let (Some(r), Some(kind)) = (read(receipt), type_of(receipt)) else {
-        return vec!["not a Signed StartReceipt or TunnelCheckpoint".to_string()];
+        return vec![
+            "not a Signed StartReceipt, TunnelCheckpoint or ObserveCheckpoint".to_string(),
+        ];
     };
     let mut found = shape(&r);
     if crate::signing::open(receipt, kind.type_name()).is_none() {
@@ -637,7 +732,7 @@ pub fn check_sequence(
         }
         if items
             .iter()
-            .map(|r| (r.plane, r.port, r.coverage))
+            .map(|r| (r.plane, r.port, r.coverage.as_str()))
             .collect::<BTreeSet<_>>()
             .len()
             > 1
@@ -688,7 +783,7 @@ pub fn check_sequence(
             StreamSummary {
                 plane: last.plane.to_string(),
                 port: last.port,
-                coverage: last.coverage.to_string(),
+                coverage: last.coverage.clone(),
                 last_seq: last.seq,
                 closed: close.is_some(),
                 in_events: last.in_events,
