@@ -100,8 +100,11 @@ pub fn launch_load(load: &[(&str, u64)]) -> Policy {
 /// each resource (`signed_offer.scarcity_of`, `terms.read_launch_load`): the last promise
 /// with the formal of `launch-load`; empty with no promise or with a value that is not
 /// valid. A value is read only if it is digits of 1_000_000 or less.
-// nodo reads a value with `str.isdigit` and `int`; this reads ASCII digits only
-// (questions_phase3.md).
+// nodo reads a value with `str.isdigit` and `int`; this reads ASCII digits only, on
+// purpose. It is stricter than nodo and safe: a value that it refuses gives no load for
+// that resource, so `check` says `NoLoad` and the service does not count on the offer (at
+// worst it pays the price of now). Known difference: other Unicode decimal digits
+// (e.g. the Arabic-Indic "\u{663}", which nodo reads as 3) are not read here.
 pub fn launch_scarcity(offer: &EstimatedCost) -> BTreeMap<&'static str, u64> {
     let formal = descriptor(LAUNCH_LOAD).formal;
     let mut out = BTreeMap::new();
