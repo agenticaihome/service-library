@@ -2,8 +2,8 @@
 //! `src/identity/schemas.py`).
 //!
 //! A schema names the type of a message and the source files that define it, by their ids.
-//! The formal is built from the bytes of the files, as nodo builds it: `contract/celaut.proto`
-//! and the files that it imports (the files of `celaut-proto/protos`), and the documents of
+//! The formal is built from the bytes of the files, as nodo builds it: `contract/celaut.proto`,
+//! `contract/extensions/` and the files that they import (the files of `celaut-proto/protos`), and the documents of
 //! the language (`contract/descriptors/documents/`, copied in `contract/` of this crate, see
 //! `contract/SOURCE`). A reader opens a content only when the context is the schema of the
 //! type that it needs, by the exact bytes of the formal (`schemas.is_schema_of`).
@@ -17,14 +17,15 @@ use celaut_proto::celaut::Descriptor;
 const CONTRACT: &[(&str, &[u8])] = &[
     ("celaut.proto", celaut_proto::CELAUT_PROTO),
     ("buffer.proto", celaut_proto::BUFFER_PROTO),
+    ("extensions/chat.proto", celaut_proto::CHAT_PROTO),
+    ("extensions/observe.proto", celaut_proto::OBSERVE_PROTO),
 ];
 
-/// The file that defines the types of each package (`schemas._ROOTS`), in its order. The
-/// extensions are not in this crate: a type of theirs has no schema here.
-const ROOTS: &[(&str, Option<&str>)] = &[
-    ("celaut.chat.", None),
-    ("celaut.observe.", None),
-    ("celaut.", Some("celaut.proto")),
+/// The file that defines the types of each package (`schemas._ROOTS`), in its order.
+const ROOTS: &[(&str, &str)] = &[
+    ("celaut.chat.", "extensions/chat.proto"),
+    ("celaut.observe.", "extensions/observe.proto"),
+    ("celaut.", "celaut.proto"),
 ];
 
 /// `schemas.LANGUAGE_DOCUMENTS`: the documents of the language of the files and of the
@@ -42,7 +43,7 @@ const ED25519: &[u8] =
 
 const MARKER: &[u8] = b"\n=== formal\n";
 
-/// A schema of a type of `celaut.proto`: the type of a signed content.
+/// A schema of a type of the protos of `celaut-proto`: the type of a signed content.
 pub trait Schema: prost::Message + Default {
     /// The full name of the type, for example `celaut.Peer`.
     const TYPE: &'static str;
@@ -64,6 +65,14 @@ schema_of!(
     StartReceipt,
     TunnelCheckpoint
 );
+
+impl Schema for celaut_proto::celaut::observe::ObserveCheckpoint {
+    const TYPE: &'static str = "celaut.observe.ObserveCheckpoint";
+}
+
+impl Schema for celaut_proto::celaut::chat::ChatEntry {
+    const TYPE: &'static str = "celaut.chat.ChatEntry";
+}
 
 fn blake2b_256_hex(data: &[u8]) -> String {
     let mut hasher = Blake2b::<U32>::new();
@@ -198,7 +207,7 @@ fn root_of(type_name: &str) -> Option<&'static str> {
     ROOTS
         .iter()
         .find(|(prefix, _)| type_name.starts_with(prefix))
-        .and_then(|(_, root)| *root)
+        .map(|(_, root)| *root)
 }
 
 /// The line `language`: the ids of the documents of the language, sorted (`schemas.language`).
@@ -214,9 +223,11 @@ fn language() -> &'static str {
     })
 }
 
-/// The line `files` of the schemas of `celaut.proto`, hashed one time (`schemas._formal`).
+/// The line `files` of the schemas of each root, hashed one time (`schemas._formal`).
 fn files_of(root: &str) -> Option<&'static str> {
     static CELAUT: OnceLock<Option<String>> = OnceLock::new();
+    static CHAT: OnceLock<Option<String>> = OnceLock::new();
+    static OBSERVE: OnceLock<Option<String>> = OnceLock::new();
     let files = |root: &str| {
         let mut files: Vec<String> = closure(root)?
             .iter()
@@ -225,10 +236,13 @@ fn files_of(root: &str) -> Option<&'static str> {
         files.sort();
         Some(files.join(","))
     };
-    match root {
-        "celaut.proto" => CELAUT.get_or_init(|| files(root)).as_deref(),
-        _ => None,
-    }
+    let cell = match root {
+        "celaut.proto" => &CELAUT,
+        "extensions/chat.proto" => &CHAT,
+        "extensions/observe.proto" => &OBSERVE,
+        _ => return None,
+    };
+    cell.get_or_init(|| files(root)).as_deref()
 }
 
 /// The formal of the schema of `type_name` (`schemas._formal`): the `key=value` lines of
@@ -282,10 +296,29 @@ mod tests {
         assert!(!is_schema_of(None, "celaut.Peer"));
     }
 
+    /// The schemas of the extensions are the ones of nodo c2a61f6f: the SHA-256 of
+    /// `schemas._formal(type_name)` as nodo computes it (the formal is long).
     #[test]
-    fn a_type_of_no_file_here_has_no_schema() {
-        assert_eq!(formal("celaut.chat.ChatAck"), None);
-        assert_eq!(formal("celaut.observe.ObserveCheckpoint"), None);
+    fn the_schemas_of_the_extensions_are_the_ones_of_nodo() {
+        let sha256 = |t: &str| {
+            hex::encode(ring::digest::digest(&ring::digest::SHA256, &formal(t).unwrap()))
+        };
+        assert_eq!(
+            sha256("celaut.observe.ObserveCheckpoint"),
+            "6faba385ea293fe06cd8c06887b514520cf601a36fe15d51002b2873c3544f72"
+        );
+        assert_eq!(
+            sha256("celaut.chat.ChatEntry"),
+            "9987cbcca782cfec8557903c2acd91d0a021b1ac3e23072cee72415c88597840"
+        );
+        assert_eq!(
+            closure("extensions/chat.proto").unwrap(),
+            ["extensions/chat.proto", "celaut.proto", "buffer.proto"]
+        );
+    }
+
+    #[test]
+    fn a_type_of_no_known_package_has_no_schema() {
         assert_eq!(formal("other.Peer"), None);
     }
 
