@@ -163,7 +163,9 @@ texts, prefixes and digests that a node used to sign are gone.
 
 ## Not done yet
 
-See the end of `SKILL.md`. Nothing was tried against a real node yet.
+See the end of `SKILL.md`. Nothing ran on a real node yet: on nodo c2a61f6f, `nodo pack --local`
+of `e2e/` stops in the packer of the node (it writes `Service.Container.config_declaration`,
+which `celaut.proto` 6e9f198d no longer has), before any instance starts.
 
 ## Develop
 
