@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use bee_rpc::buffer::Buffer;
 use bee_rpc::frame::{serialize_part, ParseOptions, Parser, Part};
-use celaut_proto::celaut::{Descriptor, Policy, Signed, TunnelRequest};
+use celaut_proto::celaut::{Policy, Signed, TunnelRequest};
 use prost::Message;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -193,19 +193,21 @@ pub fn open(
 }
 
 /// The handshake of a tunnel: the token, the port, and the receipts, which the client
-/// always asks for: the setting `receipts` with an empty value (nodo
-/// `src/utils/policies.py`: `RECEIPTS`, `parse_empty_value`).
+/// always asks for: the setting `receipts` with an empty value, with the tags, the prose and
+/// the formal of its file (nodo `src/tunneling/rpc_tunnel.py`: `tunnel_request(token, slot,
+/// receipts=True)`; `src/utils/policies.py`: `make`).
 pub fn handshake(token: &str, slot: u16) -> TunnelRequest {
+    let descriptor = crate::schema::parse(include_bytes!(
+        "../contract/descriptors/policies/tunnel_request/receipts.descriptor"
+    ))
+    .expect("a vendored file of the contract is a descriptor file");
+    debug_assert_eq!(descriptor.formal, crate::descriptors::RECEIPTS.as_bytes());
     TunnelRequest {
         token: token.to_string(),
         instance_ref: None,
         port: u32::from(slot),
         policies: vec![Policy {
-            descriptor: Some(Descriptor {
-                tags: vec!["receipts".to_string()],
-                prose: String::new(),
-                formal: crate::descriptors::RECEIPTS.as_bytes().to_vec(),
-            }),
+            descriptor: Some(descriptor),
             value: Vec::new(),
         }],
     }
