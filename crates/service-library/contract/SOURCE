@@ -1,0 +1,4 @@
+celaut-project/nodo c2a61f6fa1868f451375adac8b624f9b64da4449 (dev) contract/descriptors/documents/protobuf-dev-proto3-spec-7712b0c3.descriptor sha256 3611daa017f62aaccc759e8f933d6f9510904aaf2126b4f51f52a694e2669a92
+celaut-project/nodo c2a61f6fa1868f451375adac8b624f9b64da4449 (dev) contract/descriptors/documents/protobuf-dev-encoding-7712b0c3.descriptor sha256 984c8b1234a37dff1b86461b21ad020e01c7bc1296a10b784a3f90a1f884be62
+celaut-project/nodo c2a61f6fa1868f451375adac8b624f9b64da4449 (dev) contract/descriptors/signatures/schemes/ed25519.descriptor sha256 653fa3b905eb59689e5739a295e86699a009f2bba54180e309b3076a7c45e611
+The schema of a signed content (src/schema.rs, nodo src/identity/schemas.py) also reads contract/celaut.proto and contract/buffer.proto: they are the files of crates/celaut-proto/protos (see SOURCE there).

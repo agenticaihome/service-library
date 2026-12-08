@@ -16,3 +16,9 @@ pub mod celaut {
 }
 
 pub use prost::Message;
+
+/// The bytes of `protos/celaut.proto`: the schema of a signed content is built from them.
+pub const CELAUT_PROTO: &[u8] = include_bytes!("../protos/celaut.proto");
+
+/// The bytes of `protos/buffer.proto`, which `celaut.proto` imports.
+pub const BUFFER_PROTO: &[u8] = include_bytes!("../protos/buffer.proto");

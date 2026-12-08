@@ -30,6 +30,7 @@ pub mod receipt;
 pub mod relay;
 pub mod reputation;
 pub mod resources;
+pub mod schema;
 pub mod signing;
 pub mod skips;
 pub mod statement;
