@@ -236,21 +236,15 @@ fn the_receipts_of_the_node_digest_and_verify_through_the_wire() {
     let all: Value = serde_json::from_str(include_str!("data/node_receipts.json")).unwrap();
     for (name, case) in all.as_object().unwrap() {
         let r: Signed = decode(case);
-        // The names of the file say the type of each receipt.
-        let kind = if name.starts_with("start") {
-            receipt::ReceiptType::Start
-        } else {
-            receipt::ReceiptType::Tunnel
-        };
         assert_eq!(receipt::receipt_digest(&r), text(case, "digest"), "{name}");
         assert_eq!(
-            receipt::problems(&r, kind, None, None, None),
+            receipt::problems(&r, None, None, None),
             Vec::<String>::new(),
             "{name}"
         );
         let peer_id = signing::signer_hex(&r).unwrap();
-        assert!(receipt::verify(&r, kind, Some(&peer_id), None), "{name}");
-        assert!(!receipt::verify(&tampered(&r), kind, None, None), "{name}");
+        assert!(receipt::verify(&r, Some(&peer_id), None), "{name}");
+        assert!(!receipt::verify(&tampered(&r), None, None), "{name}");
     }
 }
 
@@ -394,7 +388,10 @@ fn the_digest_of_a_fault_evidence_matches() {
     let signers: Vec<String> = e
         .evidence
         .iter()
-        .map(|m| signing::open(m).unwrap().signer)
+        .map(|m| {
+            assert!(signing::verify(m));
+            signing::signer_hex(m).unwrap()
+        })
         .collect();
     assert!(!signers.is_empty());
     assert!(signers.iter().all(|s| *s == signers[0]));

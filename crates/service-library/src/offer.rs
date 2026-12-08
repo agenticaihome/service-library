@@ -16,6 +16,7 @@
 use celaut_proto::celaut::{Configuration, EstimatedCost, Signed};
 use prost::Message;
 
+use crate::schema::Schema;
 use crate::signing;
 
 /// Parts per million: the resolution of the load in an offer (`SCARCITY_SCALE`).
@@ -109,7 +110,10 @@ pub fn seal_with_seed(
     let mut content = offer.clone();
     content.valid_until = valid_until;
     let peer_id = signing::sign(seed, "")?.0;
-    Ok((peer_id, signing::seal(seed, content.encode_to_vec())?))
+    Ok((
+        peer_id,
+        signing::seal(seed, EstimatedCost::TYPE, content.encode_to_vec())?,
+    ))
 }
 
 /// An offer of a node and what a caller can say of it: see

@@ -13,6 +13,7 @@
 use celaut_proto::celaut::{Peer, Signed};
 use prost::Message;
 
+use crate::schema::Schema;
 use crate::signing;
 
 /// Why a `Peer` is not accepted.
@@ -29,8 +30,8 @@ pub enum PeerFault {
 /// the signer, which is the `peer_id`, and the `Peer`.
 ///
 /// There is no fallback, as in `open_peer`: a `Peer` with no signature, with a signer that
-/// is not one 32-byte Ed25519 key, or with another scheme is refused ([`PeerFault::Unsigned`]),
-/// and nothing of it is read.
+/// is not one 32-byte Ed25519 key, with another scheme, or with a `context` that is not the
+/// schema of `celaut.Peer` is refused ([`PeerFault::Unsigned`]), and nothing of it is read.
 ///
 /// The bibliography is not read: it never makes a reader refuse a message (REASON 2.9), so a
 /// `Peer` that names its documents by id and one that holds them both pass.
@@ -38,8 +39,7 @@ pub enum PeerFault {
 /// It does not judge the `ts` or the expiry of the addresses: a node keeps the last `ts`
 /// that it accepted and refuses one that is not newer, and that state is the caller's.
 pub fn verify(signed: &Signed) -> Result<(String, Peer), PeerFault> {
-    // TODO(phase3): `open_peer` also checks the context (see `signing::open_content`).
-    let opened = signing::open(signed).ok_or(PeerFault::Unsigned)?;
+    let opened = signing::open(signed, Peer::TYPE).ok_or(PeerFault::Unsigned)?;
     let peer = Peer::decode(opened.body.content.as_slice()).map_err(|_| PeerFault::NotAPeer)?;
     Ok((opened.signer, peer))
 }
@@ -47,7 +47,7 @@ pub fn verify(signed: &Signed) -> Result<(String, Peer), PeerFault> {
 /// `peer` in a `Signed` by the Ed25519 key of `seed`, as a node does (`_sign_peer`). A
 /// service never signs a peer: this is for tests and tools.
 pub fn sign_with_seed(peer: &Peer, seed: &[u8; 32]) -> Result<Signed, String> {
-    signing::seal(seed, peer.encode_to_vec())
+    signing::seal(seed, Peer::TYPE, peer.encode_to_vec())
 }
 
 #[cfg(test)]
@@ -99,5 +99,43 @@ mod tests {
             signature: signed.signature.clone(),
         };
         assert_eq!(verify(&changed), Err(PeerFault::Unsigned));
+    }
+
+    #[test]
+    fn a_peer_with_no_context_or_another_one_is_refused() {
+        let content = peer().encode_to_vec();
+        let mut body = signing::body_with_seed(&SEED, Peer::TYPE, content.clone()).unwrap();
+        body.context = None;
+        let none = signing::sign_body(&SEED, body.encode_to_vec()).unwrap();
+        assert_eq!(verify(&none), Err(PeerFault::Unsigned));
+
+        let other = signing::seal(&SEED, "celaut.EstimatedCost", content.clone()).unwrap();
+        assert_eq!(verify(&other), Err(PeerFault::Unsigned));
+
+        // The tags of a Peer, and another formal: only the bytes of the formal count.
+        let mut body = signing::body_with_seed(&SEED, Peer::TYPE, content).unwrap();
+        body.context.as_mut().unwrap().formal.push(b'\n');
+        let changed = signing::sign_body(&SEED, body.encode_to_vec()).unwrap();
+        assert_eq!(verify(&changed), Err(PeerFault::Unsigned));
+    }
+
+    /// `tests/data/nodo_signed_peer.json`: `Peer { ts, uri }` signed by nodo c2a61f6f with
+    /// `signed.wrap_with` and the key of the seed `000102..1f` (run from the nodo checkout,
+    /// protobuf < 7, `MAIN_DIR` away from the node): `seed`, `content` and `signed` in hex.
+    #[test]
+    fn a_peer_of_nodo_verifies_and_a_seal_here_is_the_same_bytes() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/data/nodo_signed_peer.json")).unwrap();
+        let bytes = |k: &str| hex::decode(v[k].as_str().unwrap()).unwrap();
+        let seed: [u8; 32] = bytes("seed").try_into().unwrap();
+        let signed = Signed::decode(bytes("signed").as_slice()).unwrap();
+
+        let (signer, read) = verify(&signed).unwrap();
+        assert_eq!(signer, signing::sign(&seed, "").unwrap().0);
+        assert_eq!(read.encode_to_vec(), bytes("content"));
+
+        let here = signing::seal(&seed, Peer::TYPE, bytes("content")).unwrap();
+        assert_eq!(here.encode_to_vec(), bytes("signed"));
+        assert_eq!(sign_with_seed(&read, &seed).unwrap(), signed);
     }
 }

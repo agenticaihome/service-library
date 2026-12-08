@@ -26,6 +26,8 @@ use blake2::digest::consts::U32;
 use blake2::{Blake2b, Digest};
 use celaut_proto::celaut::{BytesKeyValue, Hash, Signed, StartReceipt, TunnelCheckpoint};
 
+use crate::schema::Schema;
+
 /// The names of the kinds of a receipt, for a reader (not fields of the wire).
 pub const KIND_START: &str = "start";
 pub const KIND_CHECKPOINT: &str = "checkpoint";
@@ -258,15 +260,40 @@ pub fn receipt_digest(receipt: &Signed) -> String {
     blake2b_256_hex(&receipt.body)
 }
 
-/// The two messages that a receipt of this library can hold. A node names the type by the
-/// `context` of the body (`execution_receipt._type_of`); a reader here gets it from the
-/// place where the receipt came (questions_phase2.md, Q1).
+/// The two messages that a receipt of this library can hold. The `context` of the body names
+/// the type ([`type_of`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceiptType {
     /// `celaut.StartReceipt`: `ServiceInstance.receipt`.
     Start,
     /// `celaut.TunnelCheckpoint`: index 2 of `ServiceTunnel`.
     Tunnel,
+}
+
+impl ReceiptType {
+    /// The full name of the type of the content (`execution_receipt.START_TYPE`, `TUNNEL_TYPE`).
+    pub fn type_name(self) -> &'static str {
+        match self {
+            ReceiptType::Start => StartReceipt::TYPE,
+            ReceiptType::Tunnel => TunnelCheckpoint::TYPE,
+        }
+    }
+}
+
+/// The type of a receipt whose body is `body`: the one whose schema is its `context`
+/// (`execution_receipt._type_of`). `None` for another context. `celaut.observe.ObserveCheckpoint`
+/// is not here: the extension is not in this crate, so this library reads no such receipt.
+fn type_of_body(body: &celaut_proto::celaut::signed::Body) -> Option<ReceiptType> {
+    [ReceiptType::Start, ReceiptType::Tunnel]
+        .into_iter()
+        .find(|t| crate::schema::is_schema_of(body.context.as_ref(), t.type_name()))
+}
+
+/// The type of `receipt`, by the `context` of its body, with no check of the signature
+/// (`execution_receipt._type_of`). `None` if the body does not parse or names no receipt.
+pub fn type_of(receipt: &Signed) -> Option<ReceiptType> {
+    use prost::Message;
+    type_of_body(&celaut_proto::celaut::signed::Body::decode(receipt.body.as_slice()).ok()?)
 }
 
 /// What a reader takes from a receipt, before or after it checks it
@@ -313,13 +340,13 @@ fn int_of(text: &str) -> i128 {
     }
 }
 
-/// The fields of `receipt` as a `kind`, with no check of the signature
-/// (`execution_receipt.read`). `None` if the body or the content does not parse.
-// TODO(phase3): `read` takes the type from the `context` of the body, by the schema of
-// each type (`schemas.is_schema_of`); here the caller gives it (questions_phase2.md, Q1).
-pub fn read(receipt: &Signed, kind: ReceiptType) -> Option<Receipt> {
+/// The fields of `receipt`, with no check of the signature (`execution_receipt.read`). The
+/// type is the one that the `context` of the body names ([`type_of`]). `None` if the body or
+/// the content does not parse, or if the context is not the schema of a receipt.
+pub fn read(receipt: &Signed) -> Option<Receipt> {
     use prost::Message;
     let body = celaut_proto::celaut::signed::Body::decode(receipt.body.as_slice()).ok()?;
+    let kind = type_of_body(&body)?;
     let peer_id = hex::encode(&body.signer);
     let empty = Receipt {
         signed: receipt.clone(),
@@ -427,7 +454,7 @@ fn shape(r: &Receipt) -> Vec<String> {
     found
 }
 
-/// Why `receipt` is not a valid receipt of type `kind`; empty when it is
+/// Why `receipt` is not a valid receipt; empty when it is
 /// (`execution_receipt.problems`).
 ///
 /// `peer_id`, if given, is the node that the receipt must be from. `token`, if given, is
@@ -436,16 +463,15 @@ fn shape(r: &Receipt) -> Vec<String> {
 /// ([`execution_name_by_ref`], nodo#631).
 pub fn problems(
     receipt: &Signed,
-    kind: ReceiptType,
     peer_id: Option<&str>,
     token: Option<&str>,
     instance_ref: Option<&str>,
 ) -> Vec<String> {
-    let Some(r) = read(receipt, kind) else {
+    let (Some(r), Some(kind)) = (read(receipt), type_of(receipt)) else {
         return vec!["not a Signed StartReceipt or TunnelCheckpoint".to_string()];
     };
     let mut found = shape(&r);
-    if crate::signing::open(receipt).is_none() {
+    if crate::signing::open(receipt, kind.type_name()).is_none() {
         found.push("the signature does not verify".to_string());
     }
     if let Some(expected) = peer_id {
@@ -473,14 +499,9 @@ pub fn problems(
     found
 }
 
-/// Whether `receipt` is a valid receipt of type `kind` (`execution_receipt.verify`).
-pub fn verify(
-    receipt: &Signed,
-    kind: ReceiptType,
-    peer_id: Option<&str>,
-    token: Option<&str>,
-) -> bool {
-    problems(receipt, kind, peer_id, token, None).is_empty()
+/// Whether `receipt` is a valid receipt (`execution_receipt.verify`).
+pub fn verify(receipt: &Signed, peer_id: Option<&str>, token: Option<&str>) -> bool {
+    problems(receipt, peer_id, token, None).is_empty()
 }
 
 /// Whether `envs` is the map that the start receipt names, with the salt of the start
@@ -493,7 +514,7 @@ pub fn envs_match(
     salt: &[u8],
     origins: &BTreeMap<String, Origin>,
 ) -> bool {
-    let Some(start) = read(receipt, ReceiptType::Start).and_then(|r| r.start) else {
+    let Some(start) = read(receipt).and_then(|r| r.start) else {
         return false;
     };
     salt.len() == ENVS_SALT_BYTES
@@ -535,18 +556,18 @@ pub struct SequenceReport {
 }
 
 /// `check_sequence`: check a set of receipts of one execution, as a client keeps them.
-/// Each receipt comes with its type ([`ReceiptType`]).
+/// The type of each receipt is the one that its context names ([`type_of`]).
 pub fn check_sequence(
-    receipts: &[(ReceiptType, Signed)],
+    receipts: &[Signed],
     peer_id: Option<&str>,
     token: Option<&str>,
 ) -> SequenceReport {
     let mut report = SequenceReport::default();
     let mut valid: Vec<Receipt> = Vec::new();
-    for (kind, signed) in receipts {
-        let found = problems(signed, *kind, peer_id, token, None);
+    for signed in receipts {
+        let found = problems(signed, peer_id, token, None);
         if found.is_empty() {
-            if let Some(r) = read(signed, *kind) {
+            if let Some(r) = read(signed) {
                 valid.push(r);
             }
         }
@@ -729,14 +750,14 @@ pub fn check_start(
     envs: &[BytesKeyValue],
     initial_mu: Option<&str>,
 ) -> Vec<StartFault> {
-    let faults: Vec<StartFault> = problems(receipt, ReceiptType::Start, peer_id, Some(token), None)
+    let faults: Vec<StartFault> = problems(receipt, peer_id, Some(token), None)
         .into_iter()
         .map(|reason| StartFault::Invalid { reason })
         .collect();
     if !faults.is_empty() {
         return faults;
     }
-    let Some(start) = read(receipt, ReceiptType::Start).and_then(|r| r.start) else {
+    let Some(start) = read(receipt).and_then(|r| r.start) else {
         return vec![StartFault::Invalid {
             reason: "not a start receipt".to_string(),
         }];
@@ -825,8 +846,8 @@ mod tests {
         })
     }
 
-    fn seal(content: Vec<u8>) -> Signed {
-        crate::signing::seal(&KEY, content).unwrap()
+    fn seal<M: crate::schema::Schema>(content: &M) -> Signed {
+        crate::signing::seal(&KEY, M::TYPE, content.encode_to_vec()).unwrap()
     }
 
     fn start_content() -> StartReceipt {
@@ -846,7 +867,7 @@ mod tests {
     }
 
     fn start() -> Signed {
-        seal(start_content().encode_to_vec())
+        seal(&start_content())
     }
 
     fn chain(c: &Chain) -> Option<EventChain> {
@@ -881,7 +902,7 @@ mod tests {
 
     /// A tunnel checkpoint after "ping" in, "pong" and "!" out, charged `mu`.
     fn checkpoint_with(close: bool, seq: u64, ins: &[&[u8]], outs: &[&[u8]], mu: &str) -> Signed {
-        seal(checkpoint_content(close, seq, ins, outs, mu).encode_to_vec())
+        seal(&checkpoint_content(close, seq, ins, outs, mu))
     }
 
     fn checkpoint() -> Signed {
@@ -889,12 +910,16 @@ mod tests {
     }
 
     fn tunnel(signed: &Signed) -> Receipt {
-        read(signed, ReceiptType::Tunnel).unwrap()
+        read(signed).unwrap()
     }
 
     #[test]
     fn the_key_of_the_vectors() {
-        assert_eq!(read(&start(), ReceiptType::Start).unwrap().peer_id, PEER_ID);
+        assert_eq!(read(&start()).unwrap().peer_id, PEER_ID);
+        // The type is the one that the context names, and no other context is a receipt.
+        assert_eq!(type_of(&start()), Some(ReceiptType::Start));
+        let peer = crate::signing::seal(&KEY, "celaut.Peer", start_content().encode_to_vec());
+        assert_eq!(read(&peer.unwrap()), None);
     }
 
     #[test]
@@ -921,7 +946,7 @@ mod tests {
     fn the_start_receipt() {
         let r = start();
         assert_eq!(
-            problems(&r, ReceiptType::Start, Some(PEER_ID), Some(TOKEN), None),
+            problems(&r, Some(PEER_ID), Some(TOKEN), None),
             Vec::<String>::new()
         );
         assert_eq!(receipt_digest(&r), blake2b_256_hex(&r.body));
@@ -933,7 +958,7 @@ mod tests {
         assert_eq!(tunnel(&r).in_head, IN_HEAD);
         assert_eq!(tunnel(&r).out_head, OUT_HEAD);
         assert_eq!(tunnel(&r).kind, KIND_CHECKPOINT);
-        assert!(verify(&r, ReceiptType::Tunnel, None, Some(TOKEN)));
+        assert!(verify(&r, None, Some(TOKEN)));
     }
 
     #[test]
@@ -1014,7 +1039,7 @@ mod tests {
             let mut c = start_content();
             change(&mut c);
             let r = resign(&start(), c.encode_to_vec());
-            assert!(!verify(&r, ReceiptType::Start, None, None), "{field}");
+            assert!(!verify(&r, None, None), "{field}");
         }
         let checkpoint_changes: [(&str, Change<TunnelCheckpoint>); 6] = [
             ("session", |r| r.session[0] ^= 1),
@@ -1032,14 +1057,14 @@ mod tests {
             let mut c = checkpoint_content(false, 1, &[b"ping"], &[b"pong", b"!"], "7");
             change(&mut c);
             let r = resign(&checkpoint(), c.encode_to_vec());
-            assert!(!verify(&r, ReceiptType::Tunnel, None, None), "{field}");
+            assert!(!verify(&r, None, None), "{field}");
         }
         // Not signed: the salt, which is outside the receipt (`ServiceInstance`).
         let r = start();
         assert!(envs_match(&r, &envs(), &SALT, &no_origins()));
         let mut other = SALT;
         other[0] ^= 1;
-        assert!(verify(&r, ReceiptType::Start, None, None));
+        assert!(verify(&r, None, None));
         assert!(!envs_match(&r, &envs(), &other, &no_origins()));
     }
 
@@ -1072,7 +1097,7 @@ mod tests {
     #[test]
     fn a_signature_of_other_bytes_does_not_verify() {
         let good = start();
-        assert!(verify(&good, ReceiptType::Start, None, None));
+        assert!(verify(&good, None, None));
         for signature in [
             [good.signature.clone(), vec![0]].concat(),
             good.signature[..63].to_vec(),
@@ -1082,7 +1107,7 @@ mod tests {
                 body: good.body.clone(),
                 signature,
             };
-            assert!(problems(&r, ReceiptType::Start, None, None, None)
+            assert!(problems(&r, None, None, None)
                 .contains(&"the signature does not verify".to_string()));
         }
     }
@@ -1090,16 +1115,16 @@ mod tests {
     #[test]
     fn the_wrong_token_node_or_key() {
         let r = start();
-        assert!(!verify(&r, ReceiptType::Start, None, Some("another-token")));
+        assert!(!verify(&r, None, Some("another-token")));
         let other_peer = crate::signing::sign(&[0u8; 32], "").unwrap().0;
-        assert!(!verify(&r, ReceiptType::Start, Some(&other_peer), None));
+        assert!(!verify(&r, Some(&other_peer), None));
         // Signed by another key under the signer of this body.
         let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[0u8; 32]).unwrap();
         let forged = Signed {
             body: r.body.clone(),
             signature: pair.sign(&r.body).as_ref().to_vec(),
         };
-        assert!(problems(&forged, ReceiptType::Start, None, None, None)
+        assert!(problems(&forged, None, None, None)
             .contains(&"the signature does not verify".to_string()));
         // A scheme that this code does not verify.
         let mut body = celaut_proto::celaut::signed::Body::decode(r.body.as_slice()).unwrap();
@@ -1110,32 +1135,20 @@ mod tests {
             signature: pair.sign(&body).as_ref().to_vec(),
             body,
         };
-        assert!(!verify(&other_scheme, ReceiptType::Start, None, None));
+        assert!(!verify(&other_scheme, None, None));
     }
 
     #[test]
     fn the_shapes() {
         let start_refused = |c: StartReceipt, expected: &str| {
-            let found = problems(
-                &seal(c.encode_to_vec()),
-                ReceiptType::Start,
-                None,
-                None,
-                None,
-            );
+            let found = problems(&seal(&c), None, None, None);
             assert!(
                 found.iter().any(|p| p.contains(expected)),
                 "{expected}: {found:?}"
             );
         };
         let tunnel_refused = |c: TunnelCheckpoint, expected: &str| {
-            let found = problems(
-                &seal(c.encode_to_vec()),
-                ReceiptType::Tunnel,
-                None,
-                None,
-                None,
-            );
+            let found = problems(&seal(&c), None, None, None);
             assert!(
                 found.iter().any(|p| p.contains(expected)),
                 "{expected}: {found:?}"
@@ -1190,12 +1203,11 @@ mod tests {
     #[test]
     fn a_set_of_receipts() {
         let ins: [&[u8]; 3] = [b"m", b"m", b"m"];
-        let stream: Vec<(ReceiptType, Signed)> = (1..=3)
+        let stream: Vec<Signed> = (1..=3)
             .map(|n| checkpoint_with(false, n, &ins[..n as usize], &[], &(n - 1).to_string()))
             .chain([checkpoint_with(true, 4, &ins, &[], "3")])
-            .map(|s| (ReceiptType::Tunnel, s))
             .collect();
-        let mut all = vec![(ReceiptType::Start, start())];
+        let mut all = vec![start()];
         all.extend(stream.clone());
         let report = check_sequence(&all, Some(PEER_ID), Some(TOKEN));
         assert!(report.valid, "{report:?}");
@@ -1208,7 +1220,7 @@ mod tests {
         forged.into_instance.as_mut().unwrap().bytes += 100;
         forged.into_instance.as_mut().unwrap().events += 1;
         let mut set = stream.clone();
-        set.push((ReceiptType::Tunnel, seal(forged.encode_to_vec())));
+        set.push(seal(&forged));
         let report = check_sequence(&set, None, None);
         assert_eq!(report.contradictions.len(), 1);
         assert!(!report.valid);
@@ -1226,7 +1238,7 @@ mod tests {
         let mut down = stream[..3].to_vec();
         let mut c = checkpoint_content(false, 3, &ins, &[], "2");
         c.into_instance.as_mut().unwrap().bytes = 0;
-        down[2] = (ReceiptType::Tunnel, seal(c.encode_to_vec()));
+        down[2] = seal(&c);
         assert!(check_sequence(&down, None, None)
             .errors
             .iter()
@@ -1234,7 +1246,7 @@ mod tests {
 
         // A changed stored receipt.
         let mut changed = stream.clone();
-        changed[1].1.body.push(0);
+        changed[1].body.push(0);
         let report = check_sequence(&changed, None, None);
         assert!(!report.valid);
         assert!(!report.receipts[1].is_empty());
@@ -1302,7 +1314,7 @@ mod tests {
             r#type: SHA3_256_TYPE.to_vec(),
             value: id.to_vec(),
         });
-        let r = seal(c.encode_to_vec());
+        let r = seal(&c);
         let faults = check_start(
             &r,
             &SALT,

@@ -33,6 +33,7 @@ use prost::Message;
 
 use crate::error::Error as WireError;
 use crate::receipt::{blake2b_256_hex, normalize_key};
+use crate::schema::Schema;
 
 /// The prefix of the hash of a movement.
 pub const MOVEMENT_PREFIX: &str = "celaut-balance-movement:";
@@ -166,7 +167,10 @@ pub fn signature_verifies(signed: &Signed, peer_id: &str) -> bool {
 /// the key. A service never signs a statement: this is for tests and tools.
 pub fn sign_with_seed(s: &BalanceStatement, seed: &[u8; 32]) -> Result<(String, Signed), String> {
     let peer_id = crate::signing::sign(seed, "")?.0;
-    Ok((peer_id, crate::signing::seal(seed, s.encode_to_vec())?))
+    Ok((
+        peer_id,
+        crate::signing::seal(seed, BalanceStatement::TYPE, s.encode_to_vec())?,
+    ))
 }
 
 // ─── The request and its cost ─────────────────────────────────────────────

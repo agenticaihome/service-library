@@ -18,6 +18,7 @@ use blake2::{Blake2b, Digest};
 use celaut_proto::celaut::{FaultEvidence, ReputationProof, Signed};
 use prost::Message;
 
+use crate::schema::Schema;
 use crate::signing;
 
 /// The most bits of work that a node looks for (`MAX_POW_BITS`).
@@ -93,7 +94,7 @@ pub fn sign_with_seed(
     seed: &[u8; 32],
 ) -> Result<Signed, String> {
     let mut proof = proof.clone();
-    let mut body = signing::body_with_seed(seed, Vec::new())?;
+    let mut body = signing::body_with_seed(seed, ReputationProof::TYPE, Vec::new())?;
     let mut nonce = 0u64;
     let raw = loop {
         proof.pow_nonce = nonce;
@@ -119,7 +120,7 @@ mod tests {
                 prose: String::new(),
                 formal: b"name=fault".to_vec(),
             }),
-            evidence: vec![signing::seal(&[7; 32], b"message".to_vec()).unwrap()],
+            evidence: vec![signing::seal(&[7; 32], "celaut.Peer", b"message".to_vec()).unwrap()],
         }
     }
 

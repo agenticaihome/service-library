@@ -226,8 +226,12 @@ impl Fake {
         };
         let mode = self.peer_mode.load(Ordering::SeqCst);
         if mode == 0 {
-            let body =
-                service_library::signing::body_with_seed(&SEED, peer.encode_to_vec()).unwrap();
+            let body = service_library::signing::body_with_seed(
+                &SEED,
+                "celaut.Peer",
+                peer.encode_to_vec(),
+            )
+            .unwrap();
             return Signed {
                 body: body.encode_to_vec(),
                 signature: Vec::new(),

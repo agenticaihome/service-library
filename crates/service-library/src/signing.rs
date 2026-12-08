@@ -11,6 +11,7 @@ use prost::Message;
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 
 use crate::receipt::{is_hex, normalize_key};
+use crate::schema::Schema;
 
 /// Whether `signature` (128 lowercase hex digits) is the signature of `peer_id` (64
 /// lowercase hex digits) over exactly `text`.
@@ -47,10 +48,23 @@ pub struct Opened {
     pub body: Body,
 }
 
-/// Whether `signed.signature` verifies over the exact bytes of `signed.body` with the key
-/// of the body (nodo `src/identity/signed.py`: `verify`). A scheme with another formal,
-/// or with an empty one, reads as not signed. `None` if it does not verify.
-pub fn open(signed: &Signed) -> Option<Opened> {
+/// The body of `signed`, if `signed` is a `type_name` that verifies (nodo
+/// `src/identity/signed.py`: `open_signed`, with no parse of the content): the signature
+/// verifies over the exact bytes of `signed.body` with the key of the body (`verify`; a
+/// scheme with another formal, or with an empty one, reads as not signed), and the
+/// `context` of the body is the schema of `type_name` ([`crate::schema::is_schema_of`]).
+pub fn open(signed: &Signed, type_name: &str) -> Option<Opened> {
+    verified(signed).filter(|o| crate::schema::is_schema_of(o.body.context.as_ref(), type_name))
+}
+
+/// Whether `signed.signature` verifies over the exact bytes of `signed.body` with the key of
+/// the body, with a scheme that this library knows (`signed.py`: `verify`). It reads no
+/// content: a reader takes a content only through [`open`], which also checks the context.
+pub fn verify(signed: &Signed) -> bool {
+    verified(signed).is_some()
+}
+
+fn verified(signed: &Signed) -> Option<Opened> {
     if signed.body.is_empty() || signed.signature.is_empty() {
         return None;
     }
@@ -68,13 +82,11 @@ pub fn open(signed: &Signed) -> Option<Opened> {
     })
 }
 
-/// The content of `signed` as an `M`, if `signed` verifies (nodo `signed.py`: `open_signed`).
-/// The bibliography never makes a reader refuse a message (REASON 2.9), so it is not read.
-// TODO(phase3): `open_signed` also refuses a body whose `context` is not the schema of `M`
-// (`schemas.is_schema_of`); that formal is built from the bytes of the contract files
-// (questions_phase2.md, Q1). Until then the context is not checked.
-pub fn open_content<M: Message + Default>(signed: &Signed) -> Option<(Opened, M)> {
-    let opened = open(signed)?;
+/// The content of `signed` as an `M`, if `signed` verifies and its context is the schema of
+/// `M` (nodo `signed.py`: `open_signed`). The bibliography never makes a reader refuse a
+/// message (REASON 2.9), so it is not read.
+pub fn open_content<M: Schema>(signed: &Signed) -> Option<(Opened, M)> {
+    let opened = open(signed, M::TYPE)?;
     let content = M::decode(opened.body.content.as_slice()).ok()?;
     Some((opened, content))
 }
@@ -86,27 +98,31 @@ pub fn content<M: Message + Default>(signed: &Signed) -> Option<M> {
     M::decode(body.content.as_slice()).ok()
 }
 
-/// Sign the bytes of `content` with the Ed25519 key of `seed` in a `Signed` (nodo
-/// `signed.py`: `wrap_with`). A service never signs for a node: this is for tests and tools.
-// TODO(phase3): `wrap_with` also writes the `context` (the schema of the content) and the
-// bibliography of the formals (`signed_bibliography`); this body has neither
-// (questions_phase2.md, Q1). A reader here reads neither.
-pub fn seal(seed: &[u8; 32], content: Vec<u8>) -> Result<Signed, String> {
-    sign_body(seed, body_with_seed(seed, content)?.encode_to_vec())
+/// Sign the bytes of `content`, a `type_name`, with the Ed25519 key of `seed` in a `Signed`
+/// (nodo `signed.py`: `wrap_with`). A service never signs for a node: this is for tests and
+/// tools.
+pub fn seal(seed: &[u8; 32], type_name: &str, content: Vec<u8>) -> Result<Signed, String> {
+    sign_body(
+        seed,
+        body_with_seed(seed, type_name, content)?.encode_to_vec(),
+    )
 }
 
-/// The `Signed.Body` of `content` by the key of `seed`, before it is signed (nodo
-/// `signed.py`: `body_for`, with the TODO of [`seal`]). For tests and tools.
-pub fn body_with_seed(seed: &[u8; 32], content: Vec<u8>) -> Result<Body, String> {
+/// The `Signed.Body` of `content`, a `type_name`, by the key of `seed`, before it is signed
+/// (nodo `signed.py`: `body_for`): the context is the schema of `type_name` and the scheme is
+/// the file of ed25519 of nodo. For tests and tools.
+// TODO(bibliography-scope): `body_for` writes the descriptors of `contract/descriptors/` that
+// the formals of the context, of the scheme and of each `Descriptor` in the content name. The
+// context and the scheme name none (only `.proto` files and documents), so this body equals
+// the one of nodo while no `Descriptor` in the content names a descriptor of the contract.
+pub fn body_with_seed(seed: &[u8; 32], type_name: &str, content: Vec<u8>) -> Result<Body, String> {
     let pair = Ed25519KeyPair::from_seed_unchecked(seed).map_err(|e| e.to_string())?;
+    let context = crate::schema::schema(type_name)
+        .ok_or_else(|| format!("this library has no schema of {type_name}"))?;
     Ok(Body {
-        context: None,
+        context: Some(context),
         signer: pair.public_key().as_ref().to_vec(),
-        scheme: Some(celaut_proto::celaut::Descriptor {
-            tags: vec!["ed25519".to_string()],
-            prose: String::new(),
-            formal: SCHEME_FORMAL.as_bytes().to_vec(),
-        }),
+        scheme: Some(crate::schema::signature_scheme()),
         content,
         bibliography: Vec::new(),
     })

@@ -344,14 +344,16 @@ impl Checker {
     }
 
     fn examine(&mut self, receipt: Signed) -> Waiting {
-        let problems = receipt::problems(
-            &receipt,
-            receipt::ReceiptType::Tunnel,
-            self.peer_id.as_deref(),
-            Some(&self.token),
-            None,
-        );
-        let read = receipt::read(&receipt, receipt::ReceiptType::Tunnel);
+        let mut problems =
+            receipt::problems(&receipt, self.peer_id.as_deref(), Some(&self.token), None);
+        let read = receipt::read(&receipt);
+        // The type is the one that the context names: a stream carries checkpoints only.
+        if read
+            .as_ref()
+            .is_some_and(|r| r.plane != receipt::PLANE_TUNNEL)
+        {
+            problems.push("the receipt is not a TunnelCheckpoint".into());
+        }
         let (Some(r), true) = (read, problems.is_empty()) else {
             // Not signed by the node, or not for this token: its counters say nothing.
             return Waiting {

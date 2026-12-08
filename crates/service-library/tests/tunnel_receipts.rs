@@ -101,7 +101,8 @@ impl Relay {
             from_instance: chain(&outs),
             mu_charged: Some(Amount { n: "10000".into() }),
         };
-        let r = service_library::signing::seal(&KEY, r.encode_to_vec()).unwrap();
+        let r = service_library::signing::seal(&KEY, "celaut.TunnelCheckpoint", r.encode_to_vec())
+            .unwrap();
         part(2, r.encode_to_vec())
     }
 }
@@ -288,7 +289,7 @@ async fn an_honest_node_gives_checkpoints_and_a_close_that_match() {
     let rs = receipts(&events);
     assert_eq!(rs.len(), 3);
     assert!(rs.iter().all(StreamReceipt::is_good), "{rs:?}");
-    let last = receipt::read(&rs[2].receipt, receipt::ReceiptType::Tunnel).unwrap();
+    let last = receipt::read(&rs[2].receipt).unwrap();
     assert_eq!(last.kind, receipt::KIND_CLOSE);
     assert_eq!((last.in_events, last.out_bytes), (2, 10));
     assert_eq!(

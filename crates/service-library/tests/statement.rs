@@ -685,7 +685,8 @@ fn signed_with_raw_movements(
         encode_varint(bytes.len() as u64, &mut content);
         content.extend(bytes);
     }
-    let body = service_library::signing::body_with_seed(&SEED, content).unwrap();
+    let body = service_library::signing::body_with_seed(&SEED, "celaut.BalanceStatement", content)
+        .unwrap();
     service_library::signing::sign_body(&SEED, body.encode_to_vec()).unwrap()
 }
 
