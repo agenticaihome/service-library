@@ -1279,19 +1279,20 @@ async fn run(args: Args) -> Res<Value> {
             };
             let body = args.words[1..].join(" ");
             let gateway = ctx.gateway()?;
+            // The node is known before the message goes: a lookup that fails after a
+            // stored message would lose its receipt, and a retry would send it twice
+            // (nodo src/manager/chat.py:open_conversation knows its peer_id before
+            // _send_to_peer).
+            let peer_id = gateway.node_peer_id().await?;
             let ack = gateway
                 .chat(client_id, &body, conversation, args.value("topic"))
                 .await?;
             // The entry is read only when the node signed it for this client
             // (`chat_signature.open_entry`).
-            let verdict = match &ack.entry {
-                Some(signed) => Some(chat::open_entry(
-                    signed,
-                    &chat::client_ref(client_id),
-                    &gateway.node_peer_id().await?,
-                )),
-                None => None,
-            };
+            let verdict = ack
+                .entry
+                .as_ref()
+                .map(|signed| chat::open_entry(signed, &chat::client_ref(client_id), &peer_id));
             let entry = verdict.as_ref().and_then(|v| v.as_ref().ok());
             Ok(json!({
                 "stored": ack.stored,

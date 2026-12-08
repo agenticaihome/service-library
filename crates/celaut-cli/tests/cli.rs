@@ -62,6 +62,10 @@ struct Counts {
     offers: Offers,
     /// The `Configuration.offer` of each `StartService`, as the node got it.
     offers_seen: std::sync::Mutex<Vec<Option<Signed>>>,
+    /// The `Chat/Send` that reached the node.
+    chats_sent: AtomicUsize,
+    /// `GetPeerInfo` fails: the node cannot be identified.
+    no_peer_info: bool,
 }
 
 impl Default for Counts {
@@ -71,6 +75,8 @@ impl Default for Counts {
             stopped: AtomicUsize::new(0),
             offers: Offers::Valid,
             offers_seen: Default::default(),
+            chats_sent: AtomicUsize::new(0),
+            no_peer_info: false,
         }
     }
 }
@@ -226,6 +232,10 @@ impl tonic::server::StreamingService<Buffer> for Method {
                         peer_instances: vec![member],
                     }
                     .encode_to_vec()
+                }
+                "/celaut.Gateway/GetPeerInfo" if counts.no_peer_info => {
+                    let _ = tx.send(Err(Status::unavailable("no peer info"))).await;
+                    return;
                 }
                 "/celaut.Gateway/GetPeerInfo" => {
                     let rate = |formal: &str, n: &str| Rate {
@@ -514,19 +524,20 @@ fn nodo_chat_bytes(key: &str) -> Vec<u8> {
 /// The chat of the node: `Send` stores each message and gives the first entry of
 /// `node_chat.json` as its receipt; `GetThread` gives the thread of `node_chat.json`.
 #[derive(Clone)]
-struct Chat;
+struct Chat(Arc<Counts>);
 
 impl tonic::server::NamedService for Chat {
     const NAME: &'static str = "celaut.chat.Chat";
 }
 
-struct ChatSend;
+struct ChatSend(Arc<Counts>);
 
 impl tonic::server::UnaryService<ChatMessage> for ChatSend {
     type Response = ChatAck;
     type Future = BoxFuture<tonic::Response<ChatAck>, Status>;
 
     fn call(&mut self, _request: tonic::Request<ChatMessage>) -> Self::Future {
+        self.0.chats_sent.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
             Ok(tonic::Response::new(ChatAck {
                 stored: true,
@@ -567,12 +578,13 @@ where
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
         let path = request.uri().path().to_string();
+        let counts = self.0.clone();
         Box::pin(async move {
             Ok(match path.as_str() {
                 "/celaut.chat.Chat/Send" => {
                     let codec = tonic_prost::ProstCodec::<ChatAck, ChatMessage>::default();
                     tonic::server::Grpc::new(codec)
-                        .unary(ChatSend, request)
+                        .unary(ChatSend(counts), request)
                         .await
                 }
                 "/celaut.chat.Chat/GetThread" => {
@@ -593,17 +605,22 @@ async fn node() -> (Arc<Counts>, PathBuf) {
 }
 
 async fn node_with(offers: Offers) -> (Arc<Counts>, PathBuf) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let counts = Arc::new(Counts {
+    serve(Counts {
         offers,
         ..Default::default()
-    });
+    })
+    .await
+}
+
+async fn serve(counts: Counts) -> (Arc<Counts>, PathBuf) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let counts = Arc::new(counts);
     tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(Server(counts.clone()))
             .add_service(Observe)
-            .add_service(Chat)
+            .add_service(Chat(counts.clone()))
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
     (counts, dir_for(port))
@@ -1479,4 +1496,31 @@ async fn chat_reads_the_receipt_only_for_the_client() {
         out["fault"].as_str().unwrap().contains("of the client"),
         "{out}"
     );
+}
+
+/// With no `--peer-id`, `chat` finds the key of the node before it sends: a node that cannot
+/// be identified gets no message, so a retry does not send it twice.
+#[tokio::test]
+async fn chat_sends_nothing_to_a_node_that_cannot_be_identified() {
+    let (counts, dir) = serve(Counts {
+        no_peer_info: true,
+        ..Default::default()
+    })
+    .await;
+    let (code, out) = celaut(&dir, &["chat", "--client-id", "client-1", "hello"]).await;
+    assert_eq!(code, 3, "{out}");
+    assert_eq!(counts.chats_sent.load(Ordering::SeqCst), 0);
+    // The same node with the key given: the message goes.
+    let peer = nodo_chat()["peer_id"].as_str().unwrap().to_string();
+    let args = [
+        "--peer-id",
+        &peer,
+        "chat",
+        "--client-id",
+        "client-1",
+        "hello",
+    ];
+    let (code, out) = celaut(&dir, &args).await;
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(counts.chats_sent.load(Ordering::SeqCst), 1);
 }
